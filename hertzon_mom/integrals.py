@@ -42,32 +42,18 @@ def tri_pot(P, x0, y0, d):
     return I0, Ix, Iy
 
 
-@nb.njit(cache=True)
-def interp(tab_re, tab_im, lr0, dlr, n, r, v0re, v0im):
-    if r <= np.exp(lr0):
-        return complex(v0re, v0im)
-    x = (np.log(r) - lr0) / dlr
-    i = int(x)
-    if i >= n - 1:
-        i = n - 2
-    f = x - i
-    return complex(tab_re[i] * (1 - f) + tab_re[i + 1] * f, tab_im[i] * (1 - f) + tab_im[i + 1] * f)
-
-
 def gram(mesh):
-    """G_mn = int f_m . f_n dS (for surface impedance)."""
-    Ne = mesh.Ne; G = np.zeros((Ne, Ne))
-    P = mesh.nodes[mesh.tris]
-    for k in range(7):
-        r = Q7[k] @ P  # (Nt,2)
-        for i in range(3):
-            for j in range(3):
-                m = mesh.tedge[:, i]; n = mesh.tedge[:, j]; ok = (m >= 0) & (n >= 0)
-                fi = (mesh.tsign[:, i] * mesh.elen[np.maximum(m, 0)] / (2 * mesh.area))[:, None] * (r - P[:, i])
-                fj = (mesh.tsign[:, j] * mesh.elen[np.maximum(n, 0)] / (2 * mesh.area))[:, None] * (r - P[:, j])
-                v = W7[k] * mesh.area * np.sum(fi * fj, 1)
-                np.add.at(G, (m[ok], n[ok]), v[ok])
-    return G
+    """G_mn = int f_m . f_n dS (for surface impedance), sparse."""
+    from scipy.sparse import csr_matrix
+    P = mesh.nodes[mesh.tris]; rows, cols, vals = [], [], []
+    r = np.einsum('kv,tvd->ktd', Q7, P)                                  # (7, Nt, 2)
+    e = np.maximum(mesh.tedge, 0); c = mesh.tsign * mesh.elen[e] / (2 * mesh.area[:, None])
+    for i in range(3):
+        for j in range(3):
+            ok = (mesh.tedge[:, i] >= 0) & (mesh.tedge[:, j] >= 0)
+            v = np.einsum('k,ktd,ktd->t', W7, r - P[:, i], r - P[:, j]) * mesh.area * c[:, i] * c[:, j]
+            rows.append(e[ok, i]); cols.append(e[ok, j]); vals.append(v[ok])
+    return csr_matrix((np.concatenate(vals), (np.concatenate(rows), np.concatenate(cols))), shape=(mesh.Ne, mesh.Ne))
 
 
 @nb.njit(parallel=True, cache=True)
@@ -127,101 +113,170 @@ def near_qs(P, area, cent, diam, q7, w7, lay, pid, a_n, a_d, a_c, q_n, q_d, q_c,
     return PAo, PQo
 
 
+def symmetric_near(ptr, qidx, PA, PQ):
+    """Average of the near integrals of (p, q) and (q, p): the outer integral is a quadrature, the inner one exact, so
+    the two differ by the quadrature error; the average makes the Galerkin matrix exactly symmetric."""
+    from scipy.sparse import csr_matrix
+    n = len(ptr) - 1
+    T = csr_matrix((np.arange(len(qidx)), qidx, ptr), shape=(n, n)).T.tocsr(); T.sort_indices()
+    if not (np.array_equal(T.indptr, ptr) and np.array_equal(T.indices, qidx)):
+        raise ValueError('near pairs are not symmetric')
+    k = T.data
+    return 0.5 * (PA + PA[k].transpose(0, 2, 1)), 0.5 * (PQ + PQ[k])
+
+
+def color_triangles(tedge, Ne, threads):
+    """Triangles in groups without a common edge, so the triangles of a group fill different matrix rows and can run
+    in parallel. Returns (order, start of every group); a group is dealt out over the threads like cards, because the
+    work of triangle p (pairs q >= p) falls with p."""
+    Nt = len(tedge); color = np.zeros(Nt, np.int64); used = [0] * Ne
+    for t in range(Nt):
+        es = [e for e in tedge[t].tolist() if e >= 0]
+        mask = 0
+        for e in es: mask |= used[e]
+        c = 0
+        while mask >> c & 1: c += 1
+        color[t] = c
+        for e in es: used[e] |= 1 << c
+    order, start = [], [0]
+    for c in range(color.max() + 1):
+        g = np.where(color == c)[0]
+        order += [g[k::threads] for k in range(threads)]; start.append(start[-1] + len(g))
+    return np.concatenate(order).astype(np.int64), np.array(start, np.int64)
+
+
+@nb.njit(cache=True)
+def _lookup(tab, lr0, dlr, ntab, r2, zero, g):
+    """g[0] (vector) and g[1] (scalar potential) at every frequency at the distance sqrt(r2): tab (ntab, nf, 2), linear
+    over log rho."""
+    x = (0.5 * np.log(r2) - lr0) / dlr if r2 > 0 else -1.0
+    if x <= 0:
+        for f in range(g.shape[1]):
+            g[0, f] = zero[f, 0]; g[1, f] = zero[f, 1]
+        return
+    i = min(int(x), ntab - 2); b = x - i; a = 1 - b
+    for f in range(g.shape[1]):
+        g[0, f] = a * tab[i, f, 0] + b * tab[i + 1, f, 0]
+        g[1, f] = a * tab[i, f, 1] + b * tab[i + 1, f, 1]
+
+
 @nb.njit(parallel=True, cache=True)
-def fill_f(P, area, cent, diam, tedge, tsign, elen, Ne, q7, w7, q3, w3, ptr, qidx, PAn, PQn, lay, pid,
-           lr0, dlr, ntab, rA_re, rA_im, rq_re, rq_im, tA_re, tA_im, tq_re, tq_im, r0A, r0q, omega, far_fac):
-    """Z(f) from the precomputed near terms plus the tabulated remainder/total Green's functions per layer pair
-    (tables of shape (npair, ntab), r0A/r0q (npair,) the remainder at rho = 0)."""
-    Nt = P.shape[0]
-    Zp = np.zeros((Ne, Ne), np.complex128); Zm = np.zeros((Ne, Ne), np.complex128)
-    jw = 1j * omega
-    for p in nb.prange(Nt):
-        rk7 = np.zeros((7, 2)); rk3 = np.zeros((3, 2)); rl7 = np.zeros((7, 2)); rl3 = np.zeros((3, 2))
-        for k in range(7):
-            rk7[k, 0] = q7[k, 0] * P[p, 0, 0] + q7[k, 1] * P[p, 1, 0] + q7[k, 2] * P[p, 2, 0]
-            rk7[k, 1] = q7[k, 0] * P[p, 0, 1] + q7[k, 1] * P[p, 1, 1] + q7[k, 2] * P[p, 2, 1]
-        for k in range(3):
-            rk3[k, 0] = q3[k, 0] * P[p, 0, 0] + q3[k, 1] * P[p, 1, 0] + q3[k, 2] * P[p, 2, 0]
-            rk3[k, 1] = q3[k, 0] * P[p, 0, 1] + q3[k, 1] * P[p, 1, 1] + q3[k, 2] * P[p, 2, 1]
-        PA = np.zeros((3, 3), np.complex128)
-        c = ptr[p]
-        for q in range(Nt):
-            pr = pid[lay[p], lay[q]]
-            for i in range(3):
-                for j in range(3):
-                    PA[i, j] = 0.0
-            PQ = 0.0 + 0.0j
-            if c < ptr[p + 1] and qidx[c] == q:
-                for i in range(3):
-                    for j in range(3):
-                        PA[i, j] = PAn[c, i, j]
-                PQ = PQn[c]
+def fill_many(P, area, cent, diam, tedge, tsign, elen, Ne, q7, w7, q3, w3, ptr, qidx, PAn, PQn, lay, pid,
+              lr0, dlr, rem, rem0, tot, cA, cq, far_fac, order, start):
+    """Z at nf frequencies in one pass over the triangle pairs p <= q (nf, Ne, Ne), exactly symmetric.
+
+    The geometry of a pair (distances, table positions, test and basis functions) is the same at every frequency, so
+    it is evaluated once. rem, tot: remainder and total Green's functions (npair, ntab, nf, 2), [.., 0] vector and
+    [.., 1] scalar potential; rem0 (npair, nf, 2): the remainder at rho = 0; cA, cq (nf,): j w / 4 and 1 / (j w)."""
+    nf = len(cA); ntab = tot.shape[1]
+    Z = np.empty((nf, Ne, Ne), np.complex128)
+    for m in nb.prange(Ne):
+        Z[:, m, :] = 0
+    none = np.zeros((nf, 2), np.complex128)
+    for col in range(len(start) - 1):
+        for kp in nb.prange(start[col], start[col + 1]):
+            p = order[kp]
+            rp7 = np.zeros((7, 2)); rp3 = np.zeros((3, 2)); rq7 = np.zeros((7, 2)); rq3 = np.zeros((3, 2))
+            for k in range(7):
+                for d in range(2):
+                    rp7[k, d] = q7[k, 0] * P[p, 0, d] + q7[k, 1] * P[p, 1, d] + q7[k, 2] * P[p, 2, d]
+            for k in range(3):
+                for d in range(2):
+                    rp3[k, d] = q3[k, 0] * P[p, 0, d] + q3[k, 1] * P[p, 1, d] + q3[k, 2] * P[p, 2, d]
+            PA = np.zeros((3, 3, nf), np.complex128); PQ = np.zeros(nf, np.complex128); g = np.zeros((2, nf), np.complex128)
+            c = ptr[p]
+            while c < ptr[p + 1] and qidx[c] < p:
                 c += 1
-                for l in range(7):
-                    rl7[l, 0] = q7[l, 0] * P[q, 0, 0] + q7[l, 1] * P[q, 1, 0] + q7[l, 2] * P[q, 2, 0]
-                    rl7[l, 1] = q7[l, 0] * P[q, 0, 1] + q7[l, 1] * P[q, 1, 1] + q7[l, 2] * P[q, 2, 1]
-                for k in range(7):
-                    x0 = rk7[k, 0]; y0 = rk7[k, 1]
-                    I0A = 0.0 + 0.0j; IxA = 0.0 + 0.0j; IyA = 0.0 + 0.0j; I0q = 0.0 + 0.0j
+            for q in range(p, P.shape[0]):
+                pr = pid[lay[p], lay[q]]
+                if c < ptr[p + 1] and qidx[c] == q:
+                    for i in range(3):
+                        for j in range(3):
+                            PA[i, j, :] = PAn[c, i, j]
+                    PQ[:] = PQn[c]
+                    c += 1
                     for l in range(7):
-                        r = np.sqrt((x0 - rl7[l, 0]) ** 2 + (y0 - rl7[l, 1]) ** 2)
-                        ww = w7[l] * area[q]
-                        gA = interp(rA_re[pr], rA_im[pr], lr0, dlr, ntab, r, r0A[pr].real, r0A[pr].imag)
-                        gq = interp(rq_re[pr], rq_im[pr], lr0, dlr, ntab, r, r0q[pr].real, r0q[pr].imag)
-                        I0A += ww * gA; IxA += ww * gA * rl7[l, 0]; IyA += ww * gA * rl7[l, 1]; I0q += ww * gq
-                    wk = w7[k] * area[p]
-                    PQ += wk * I0q
-                    for i in range(3):
-                        ax = x0 - P[p, i, 0]; ay = y0 - P[p, i, 1]
-                        for j in range(3):
-                            PA[i, j] += wk * (ax * (IxA - P[q, j, 0] * I0A) + ay * (IyA - P[q, j, 1] * I0A))
-            else:
-                dc = np.sqrt((cent[p, 0] - cent[q, 0]) ** 2 + (cent[p, 1] - cent[q, 1]) ** 2)
-                s = max(diam[p], diam[q])
-                if dc > far_fac * s:
-                    ww = area[p] * area[q]
-                    gA = interp(tA_re[pr], tA_im[pr], lr0, dlr, ntab, dc, 0.0, 0.0)
-                    gq = interp(tq_re[pr], tq_im[pr], lr0, dlr, ntab, dc, 0.0, 0.0)
-                    PQ = ww * gq
-                    for i in range(3):
-                        ax = cent[p, 0] - P[p, i, 0]; ay = cent[p, 1] - P[p, i, 1]
-                        for j in range(3):
-                            bx = cent[q, 0] - P[q, j, 0]; by = cent[q, 1] - P[q, j, 1]
-                            PA[i, j] = ww * gA * (ax * bx + ay * by)
+                        for d in range(2):
+                            rq7[l, d] = q7[l, 0] * P[q, 0, d] + q7[l, 1] * P[q, 1, d] + q7[l, 2] * P[q, 2, d]
+                    n1 = 7; n2 = 7; pp = rp7; pq = rq7; wq = w7; tab = rem[pr]; zero = rem0[pr]
                 else:
-                    for l in range(3):
-                        rl3[l, 0] = q3[l, 0] * P[q, 0, 0] + q3[l, 1] * P[q, 1, 0] + q3[l, 2] * P[q, 2, 0]
-                        rl3[l, 1] = q3[l, 0] * P[q, 0, 1] + q3[l, 1] * P[q, 1, 1] + q3[l, 2] * P[q, 2, 1]
-                    for k in range(3):
-                        for l in range(3):
-                            r = np.sqrt((rk3[k, 0] - rl3[l, 0]) ** 2 + (rk3[k, 1] - rl3[l, 1]) ** 2)
-                            ww = w3[k] * w3[l] * area[p] * area[q]
-                            gA = interp(tA_re[pr], tA_im[pr], lr0, dlr, ntab, r, 0.0, 0.0)
-                            gq = interp(tq_re[pr], tq_im[pr], lr0, dlr, ntab, r, 0.0, 0.0)
-                            PQ += ww * gq
-                            for i in range(3):
-                                ax = rk3[k, 0] - P[p, i, 0]; ay = rk3[k, 1] - P[p, i, 1]
-                                for j in range(3):
-                                    bx = rl3[l, 0] - P[q, j, 0]; by = rl3[l, 1] - P[q, j, 1]
-                                    PA[i, j] += ww * gA * (ax * bx + ay * by)
-            for i in range(3):
-                mm = tedge[p, i]
-                if mm < 0:
-                    continue
-                sm = tsign[p, i]
-                for j in range(3):
-                    nn = tedge[q, j]
-                    if nn < 0:
+                    dx = cent[p, 0] - cent[q, 0]; dy = cent[p, 1] - cent[q, 1]; dc = dx * dx + dy * dy
+                    s = far_fac * max(diam[p], diam[q])
+                    if dc > s * s:
+                        # centroid rule: one distance for the whole pair
+                        _lookup(tot[pr], lr0, dlr, ntab, dc, none, g)
+                        for i in range(3):
+                            mm = tedge[p, i]
+                            if mm < 0:
+                                continue
+                            ax = cent[p, 0] - P[p, i, 0]; ay = cent[p, 1] - P[p, i, 1]; fm = tsign[p, i] * elen[mm]
+                            for j in range(3):
+                                nn = tedge[q, j]
+                                if nn < 0:
+                                    continue
+                                fac = fm * tsign[q, j] * elen[nn]
+                                ab = fac * (ax * (cent[q, 0] - P[q, j, 0]) + ay * (cent[q, 1] - P[q, j, 1]))
+                                for f in range(nf):
+                                    Z[f, mm, nn] += cA[f] * g[0, f] * ab + cq[f] * g[1, f] * fac
                         continue
-                    sn = tsign[q, j]
-                    fac = sm * sn * elen[mm] * elen[nn] / (area[p] * area[q])
-                    val = jw * fac / 4 * PA[i, j] + fac * PQ / jw
-                    if sm > 0:
-                        Zp[mm, nn] += val
-                    else:
-                        Zm[mm, nn] += val
-    Zp += Zm
-    return Zp
+                    PA[:] = 0; PQ[:] = 0
+                    for l in range(3):
+                        for d in range(2):
+                            rq3[l, d] = q3[l, 0] * P[q, 0, d] + q3[l, 1] * P[q, 1, d] + q3[l, 2] * P[q, 2, d]
+                    n1 = 3; n2 = 3; pp = rp3; pq = rq3; wq = w3; tab = tot[pr]; zero = none
+                for k in range(n1):
+                    for l in range(n2):
+                        dx = pp[k, 0] - pq[l, 0]; dy = pp[k, 1] - pq[l, 1]
+                        _lookup(tab, lr0, dlr, ntab, dx * dx + dy * dy, zero, g)
+                        ww = wq[k] * wq[l] * area[p] * area[q]
+                        for f in range(nf):
+                            PQ[f] += ww * g[1, f]
+                        for i in range(3):
+                            ax = pp[k, 0] - P[p, i, 0]; ay = pp[k, 1] - P[p, i, 1]
+                            for j in range(3):
+                                ab = ww * (ax * (pq[l, 0] - P[q, j, 0]) + ay * (pq[l, 1] - P[q, j, 1]))
+                                for f in range(nf):
+                                    PA[i, j, f] += ab * g[0, f]
+                h = (0.5 if p == q else 1.0) / (area[p] * area[q])            # Z = T + T^T below
+                for i in range(3):
+                    mm = tedge[p, i]
+                    if mm < 0:
+                        continue
+                    for j in range(3):
+                        nn = tedge[q, j]
+                        if nn < 0:
+                            continue
+                        fac = h * tsign[p, i] * tsign[q, j] * elen[mm] * elen[nn]
+                        for f in range(nf):
+                            Z[f, mm, nn] += fac * (cA[f] * PA[i, j, f] + cq[f] * PQ[f])
+    # Z = T + T^T in place, by blocks (every block pair touches its own entries)
+    B = 64; nb_ = (Ne + B - 1) // B
+    for ib in nb.prange(nb_):
+        i0 = ib * B; i1 = min(i0 + B, Ne)
+        for f in range(nf):
+            for j0 in range(i0, Ne, B):
+                for i in range(i0, i1):
+                    for j in range(max(i, j0), min(j0 + B, Ne)):
+                        v = Z[f, i, j] + Z[f, j, i]
+                        Z[f, i, j] = v; Z[f, j, i] = v
+    return Z
+
+
+def combine(Ws, c):
+    """sum_l c[l] Ws[l] of equal matrices."""
+    out = np.empty_like(Ws[0])
+    for l, W in enumerate(Ws):
+        _axpy(W, float(c[l]), out, l == 0)
+    return out
+
+
+@nb.njit(parallel=True, cache=True)
+def _axpy(A, c, out, first):
+    for i in nb.prange(A.shape[0]):
+        if first:
+            for j in range(A.shape[1]): out[i, j] = c * A[i, j]
+        else:
+            for j in range(A.shape[1]): out[i, j] += c * A[i, j]
 
 
 def near_pairs(cent, diam, near_fac):

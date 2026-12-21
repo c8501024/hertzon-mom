@@ -47,10 +47,13 @@ filters, couplers and feed networks with full electromagnetic coupling in second
 - **Ports:** each port is a feed line driven by a delta gap. The line current is fitted to forward and backward
   waves with a common propagation constant, and the reference plane is moved back to the board edge. S-parameters
   are renormalised to 50 Ω.
-- **Fast frequency sweep:** ω·Z(ω) is interpolated from 4–5 Chebyshev fills, because it is nearly a polynomial in
+- **Fast frequency sweep:** ω·Z(ω) is interpolated from 3–9 Chebyshev fills, because it is nearly a polynomial in
   ω. A reduced-basis method then solves all 201 frequencies in the span of a few full solutions, and a greedy
-  residual check picks where the next full solve is needed. A filter sweep typically needs 6–10 LU factorisations.
-- **Single-precision LU with double-precision refinement,** on the GPU (CuPy) when available, otherwise on the CPU.
+  residual check picks where the next full solve is needed. A filter sweep typically needs 6–12 factorisations.
+- **Symmetric fill and solve:** every pair of triangles is integrated once, for all fill frequencies in one pass, and
+  the matrix is factorised as L·Lᵀ (half the work of an LU, which remains the fallback).
+- **Single-precision factorisation with double-precision refinement,** on the GPU (CuPy, LU) when available,
+  otherwise on the CPU.
 - **Two mesh levels:**
   - `fast`: the default cells.
   - `accurate`: extra refinement along copper edges that face a slot narrower than 3 h. This reaches the
@@ -220,7 +223,8 @@ hertzon_mom/
   stack.py      multilayer stack: transmission-line Green's functions, static image series, tabulation
   integrals.py  analytic triangle potentials, numba matrix fill, near-pair precomputation
   mesh.py       gmsh triangulation, feed lines, delta gaps, slot refinement, RWG bookkeeping
-  solver.py     Model, port wave fit, reduced-basis sweep, GPU/CPU LU
+  symsolve.py   complex symmetric L·Lᵀ factorisation in single precision
+  solver.py     Model, port wave fit, reduced-basis sweep, GPU/CPU solve
   farfield.py   radiation pattern, gain, directivity and efficiency
   currents.py   surface current density, via currents, plot and VTK export
   nearfield.py  E and H fields in and above the board (spectral domain, FFT)

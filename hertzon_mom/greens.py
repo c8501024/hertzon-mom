@@ -13,6 +13,46 @@ EPS0 = 8.8541878128e-12
 C0 = 1 / np.sqrt(MU0 * EPS0)
 
 
+def sommerfeld(spec, rho, k0, ke, kmin, kglob, ntab=3000):
+    """int_0^inf (RA, Rq)(k) J0(k rho) k dk for every rho; spec(k) -> (RA, Rq), smooth remainders that decay faster
+    than 1/k (quasi-static part removed).
+
+    0..ke (branch points and poles) runs on an elliptic detour in the upper half plane, whose height b(rho) keeps
+    J0 bounded; the spectrum is evaluated once per distinct b. The real axis beyond ke runs up to K(rho) =
+    max(kmin, 3000 / rho), at most kglob (beyond it the oscillating integrand cancels). There the spectrum is smooth
+    in log k: it is evaluated once at ntab points and splined, not again for every rho.
+    """
+    from scipy.interpolate import CubicSpline
+    from scipy.special import j0 as j0r
+    rho = np.asarray(rho, float)
+    out = np.zeros((2, len(rho)), complex)
+    xg, wg = leggauss(300)
+    t = (xg + 1) * np.pi / 2; wt = wg * np.pi / 2
+    A = ke / 2
+    bs, ib = np.unique(np.minimum(0.3 * k0, 1.0 / np.maximum(rho, 1e-9)), return_inverse=True)
+    kr = A * (1 - np.cos(t))[None, :] + 1j * bs[:, None] * np.sin(t)[None, :]
+    dk = A * np.sin(t)[None, :] + 1j * bs[:, None] * np.cos(t)[None, :]
+    R = np.array(spec(kr)) * (kr * dk * wt[None, :])
+    out += np.einsum('cij,ij->ci', R[:, ib], jv(0, kr[ib] * rho[:, None]))
+    if kglob <= ke:
+        return out[0], out[1]
+    # k^3 R is slowly varying: splined over log k
+    u = np.linspace(np.log(ke), np.log(kglob), ntab); k = np.exp(u)
+    spl = CubicSpline(u, np.stack(spec(k + 0j), 1) * (k ** 3)[:, None])
+    xg8, wg8 = leggauss(8)
+    for i, r in enumerate(rho):
+        Ke = min(kglob, max(kmin, 3000 / max(r, 1e-12)))
+        if Ke <= ke:
+            continue
+        pw = min(np.pi / max(r, 1e-12), (Ke - ke) / 40)
+        npan = int(np.ceil((Ke - ke) / pw))
+        e = ke + (Ke - ke) * np.linspace(0, 1, npan + 1) ** (2 if r * Ke < 50 else 1)
+        lo, hi = e[:-1, None], e[1:, None]
+        k = ((lo + hi) / 2 + (hi - lo) / 2 * xg8[None, :]).ravel(); w = ((hi - lo) / 2 * wg8[None, :]).ravel()
+        out[:, i] += (j0r(k * r) * w / (k * k)) @ spl(np.log(k))
+    return out[0], out[1]
+
+
 class SlabGreens:
     def __init__(self, f, eps_r, tand, h, rho_max, n_img_tol=1e-7):
         self.f, self.h = f, h
@@ -51,35 +91,10 @@ class SlabGreens:
         return FA - FAqs, Fq - Fqqs
 
     def _remainder(self, rho):
-        """R_A(rho) = 1/(2pi) int (FA-FAqs) J0 kr dkr (times mu0), same for q (times 1/eps0). Vectorised over rho."""
-        from scipy.special import j0 as j0r
-        k0, k1 = self.k0, self.k1
-        kmax_e = 1.2 * abs(k1.real) + 0.5 * k0
-        rho = np.asarray(rho, float)
-        # elliptic detour in the upper half plane (per-rho height b keeps J0 bounded)
-        xg, wg = leggauss(300)
-        t = (xg + 1) * np.pi / 2; wt = wg * np.pi / 2
-        A = kmax_e / 2
-        b = np.minimum(0.3 * k0, 1.0 / np.maximum(rho, 1e-9))[:, None]
-        kr = A * (1 - np.cos(t))[None, :] + 1j * b * np.sin(t)[None, :]
-        dk = A * np.sin(t)[None, :] + 1j * b * np.cos(t)[None, :]
-        RA, Rq = self._spec(kr)
-        jj = jv(0, kr * rho[:, None]) * kr * dk * wt[None, :]
-        out_A = np.sum(RA * jj, 1); out_q = np.sum(Rq * jj, 1)
-        # real-axis tail: per rho up to Kend(rho); beyond it the oscillating 1/k^2 integrand cancels
-        Kglob = 3000 * abs(k1.real) + 60 / self.h
-        xg8, wg8 = leggauss(8)
-        for i, r in enumerate(rho):
-            Ke = min(Kglob, max(60 * abs(k1.real), 3000 / max(r, 1e-12)))
-            pw = min(np.pi / max(r, 1e-12), (Ke - kmax_e) / 40)
-            npan = int(np.ceil((Ke - kmax_e) / pw))
-            e = kmax_e + (Ke - kmax_e) * np.linspace(0, 1, npan + 1) ** (2 if r * Ke < 50 else 1)
-            lo, hi = e[:-1, None], e[1:, None]
-            k = ((lo + hi) / 2 + (hi - lo) / 2 * xg8[None, :]).ravel(); w = ((hi - lo) / 2 * wg8[None, :]).ravel()
-            RA, Rq = self._spec(k + 0j)
-            J = j0r(k * r) * k * w
-            out_A[i] += RA @ J; out_q[i] += Rq @ J
-        return out_A * MU0 / (2 * np.pi), out_q / (2 * np.pi * EPS0)
+        """R_A(rho) = 1/(2pi) int (FA-FAqs) J0 kr dkr (times mu0), same for q (times 1/eps0)."""
+        kr1 = abs(self.k1.real)
+        A, q = sommerfeld(self._spec, rho, self.k0, 1.2 * kr1 + 0.5 * self.k0, 60 * kr1, 3000 * kr1 + 60 / self.h)
+        return A * MU0 / (2 * np.pi), q / (2 * np.pi * EPS0)
 
     def _tabulate(self, rho_max):
         rho_max = rho_max * 1.05 + 1e-4

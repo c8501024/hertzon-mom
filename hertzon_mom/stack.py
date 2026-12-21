@@ -17,7 +17,6 @@ The smooth dynamic remainder is integrated numerically (Sommerfeld integral) and
 For a single layer this reproduces greens.SlabGreens.
 """
 import numpy as np
-from scipy.special import jv
 from numpy.polynomial.legendre import leggauss
 
 MU0 = 4e-7 * np.pi
@@ -219,38 +218,13 @@ class LayeredGreens:
         return RA, Rq
 
     def _remainder(self, rho):
-        from scipy.special import j0 as j0r
-        st = self.stack; k0 = self.k0
-        kmaxr = k0 * np.sqrt(st.er.max())
-        kmax_e = 1.2 * kmaxr + 0.5 * k0
-        rho = np.asarray(rho, float)
-        xg, wg = leggauss(300)
-        t = (xg + 1) * np.pi / 2; wt = wg * np.pi / 2
-        A = kmax_e / 2
-        b = np.minimum(0.3 * k0, 1.0 / np.maximum(rho, 1e-9))[:, None]
-        kr = A * (1 - np.cos(t))[None, :] + 1j * b * np.sin(t)[None, :]
-        dk = A * np.sin(t)[None, :] + 1j * b * np.cos(t)[None, :]
-        RA, Rq = self._spec(kr)
-        jj = jv(0, kr * rho[:, None]) * kr * dk * wt[None, :]
-        out_A = np.sum(RA * jj, 1); out_q = np.sum(Rq * jj, 1)
-        tmin = st.t.min()
-        Kglob = 3000 * kmaxr + 60 / tmin
+        from .greens import sommerfeld
+        kmaxr = self.k0 * np.sqrt(self.stack.er.max())
+        Kglob = 3000 * kmaxr + 60 / self.stack.t.min()
         if self.dz > 0:
             Kglob = min(Kglob, max(60 * kmaxr, 40 / self.dz))
-        xg8, wg8 = leggauss(8)
-        for i, r in enumerate(rho):
-            Ke = min(Kglob, max(60 * kmaxr, 3000 / max(r, 1e-12)))
-            if Ke <= kmax_e:
-                continue
-            pw = min(np.pi / max(r, 1e-12), (Ke - kmax_e) / 40)
-            npan = int(np.ceil((Ke - kmax_e) / pw))
-            e = kmax_e + (Ke - kmax_e) * np.linspace(0, 1, npan + 1) ** (2 if r * Ke < 50 else 1)
-            lo, hi = e[:-1, None], e[1:, None]
-            k = ((lo + hi) / 2 + (hi - lo) / 2 * xg8[None, :]).ravel(); w = ((hi - lo) / 2 * wg8[None, :]).ravel()
-            RA, Rq = self._spec(k + 0j)
-            J = j0r(k * r) * k * w
-            out_A[i] += RA @ J; out_q[i] += Rq @ J
-        return out_A * MU0 / (2 * np.pi), out_q / (2 * np.pi * EPS0)
+        A, q = sommerfeld(self._spec, rho, self.k0, 1.2 * kmaxr + 0.5 * self.k0, 60 * kmaxr, Kglob)
+        return A * MU0 / (2 * np.pi), q / (2 * np.pi * EPS0)
 
     def _tabulate(self, rho_max):
         rho_max = rho_max * 1.05 + 1e-4
