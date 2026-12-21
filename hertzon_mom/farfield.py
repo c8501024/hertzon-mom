@@ -1,0 +1,86 @@
+"""Far field of the surface currents on a grounded slab (upper half space), gain, directivity and efficiency.
+
+The current sheet sits on top of a substrate of height h on an infinite ground plane. In the spectral domain each
+plane-wave component sees a transmission line: free space above (TM: eta0*cos(theta), TE: eta0/cos(theta)) in
+parallel with the short-circuited substrate below (j*Z1*tan(k1z*h)). The tangential field in the top plane is
+E_t = -Z_par * J_t for the TM (along k_rho) and TE (across) parts, and its plane-wave spectrum gives the far field
+
+    E_theta = j k0 e^{-j k0 r} / (2 pi r) * E_u,     E_phi = j k0 cos(theta) e^{-j k0 r} / (2 pi r) * E_v.
+
+Only currents on the board are taken, not those on the feed-line extensions that the port model adds outside
+the board edge. The accepted power is taken from the port waves at the reference plane, so gain = 4 pi U / P_acc
+includes conductor, dielectric and surface-wave loss.
+"""
+import numpy as np
+from shapely import contains_xy
+from .greens import MU0, EPS0
+from .integrals import Q7, W7
+
+C0 = 1 / np.sqrt(MU0 * EPS0); ETA0 = np.sqrt(MU0 / EPS0)
+
+
+def _current_samples(model, X):
+    """Quadrature points (M,2), weights (M,) and current density (M,2) of the RWG solution X (Ne,) on the board."""
+    m = model.mesh; P = m.nodes[m.tris]                                   # (Nt,3,2)
+    pts = np.einsum('qk,tkd->tqd', Q7, P)                                 # (Nt,7,2)
+    J = np.zeros(pts.shape, complex)
+    for i in range(3):
+        e = m.tedge[:, i]; ok = e >= 0
+        c = np.where(ok, m.tsign[:, i] * m.elen[np.maximum(e, 0)] / (2 * m.area) * X[np.maximum(e, 0)], 0)
+        J += c[:, None, None] * (pts - P[:, None, i, :])
+    w = (W7[None, :] * m.area[:, None])
+    pts = pts.reshape(-1, 2); J = J.reshape(-1, 2); w = w.reshape(-1)
+    on = contains_xy(model.board.buffer(1e-9), pts[:, 0], pts[:, 1])
+    return pts[on], w[on], J[on]
+
+
+def far_field(model, f, X, theta, phi):
+    """E_theta, E_phi times r*e^{j k0 r} on the grid theta (rad, 0..pi/2) x phi (rad). Shapes (len(theta), len(phi))."""
+    pts, w, J = _current_samples(model, X)
+    return far_field_from_currents(pts, w, J, f, model.er, model.tand, model.h, theta, phi)
+
+
+def far_field_from_currents(pts, w, J, f, eps_r, tand, h, theta, phi):
+    """Far field of point currents J (M,2) with weights w at pts (M,2) on top of a grounded slab."""
+    k0 = 2 * np.pi * f / C0; er = eps_r * (1 - 1j * tand)
+    T, F = np.meshgrid(theta, phi, indexing='ij')
+    kx = (k0 * np.sin(T) * np.cos(F)).ravel(); ky = (k0 * np.sin(T) * np.sin(F)).ravel()
+    ph = np.exp(1j * (np.outer(kx, pts[:, 0]) + np.outer(ky, pts[:, 1])))   # (G, M)
+    Jx = ph @ (w * J[:, 0]); Jy = ph @ (w * J[:, 1])
+    st, ct = np.sin(T).ravel(), np.cos(T).ravel(); cp, sp = np.cos(F).ravel(), np.sin(F).ravel()
+    Ju = Jx * cp + Jy * sp; Jv = -Jx * sp + Jy * cp
+    k0z = k0 * ct; k1z = k0 * np.sqrt(er - st ** 2 + 0j); w_ = 2 * np.pi * f
+    tl = 1j * np.tan(k1z * h)
+    Z0tm = k0z / (w_ * EPS0); Z1tm = k1z / (w_ * EPS0 * er)
+    Z0te = w_ * MU0 / np.maximum(k0z, 1e-30); Z1te = w_ * MU0 / k1z
+    Ztm = 1 / (1 / np.maximum(Z0tm, 1e-30) + 1 / (Z1tm * tl))
+    Zte = 1 / (1 / Z0te + 1 / (Z1te * tl))
+    Eth = 1j * k0 / (2 * np.pi) * (-Ztm * Ju); Eph = 1j * k0 * ct / (2 * np.pi) * (-Zte * Jv)
+    return Eth.reshape(T.shape), Eph.reshape(T.shape)
+
+
+def antenna_parameters(model, f, port=0, ntheta=46, nphi=73):
+    """Solve at f with port `port` driven and return a dict with the pattern and the scalar antenna figures.
+
+    gain/directivity are dBi on the theta x phi grid; 'realized_gain' includes the 50-ohm mismatch.
+    """
+    from .solver import zc_hj, renorm
+    S, gam, _, X = model.solve(f)
+    A, B = model._last_AB
+    zc = zc_hj(model.ports[port]['width'], model.h, model.er)[0]
+    p_acc = 0.5 * zc * (abs(A[port, port]) ** 2 - abs(B[port, port]) ** 2)
+    th = np.linspace(0, np.pi / 2, ntheta); ph = np.linspace(0, 2 * np.pi, nphi)
+    Et, Ep = far_field(model, f, X[:, port], th, ph)
+    U = (abs(Et) ** 2 + abs(Ep) ** 2) / (2 * ETA0)
+    wt = np.trapezoid(np.trapezoid(U * np.sin(th)[:, None], ph, axis=1), th)
+    p_rad = wt
+    D = 4 * np.pi * U / p_rad; G = 4 * np.pi * U / p_acc
+    S50 = renorm(S, zc)
+    mis = 1 - abs(S50[port, port]) ** 2
+    i = np.unravel_index(np.argmax(G), G.shape)
+    return {'f': f, 'theta': th, 'phi': ph, 'E_theta': Et, 'E_phi': Ep,
+            'directivity_dBi': 10 * np.log10(D), 'gain_dBi': 10 * np.log10(G),
+            'max_directivity_dBi': float(10 * np.log10(D.max())), 'max_gain_dBi': float(10 * np.log10(G.max())),
+            'max_realized_gain_dBi': float(10 * np.log10(G.max() * mis)),
+            'radiation_efficiency': float(p_rad / p_acc), 'P_accepted': float(p_acc), 'P_radiated': float(p_rad),
+            'S11_50ohm': complex(S50[port, port]), 'max_direction_deg': (float(np.degrees(th[i[0]])), float(np.degrees(ph[i[1]])))}

@@ -26,6 +26,8 @@ class Model:
         self.h = g['h'] if 'h' in g else g['h_mm']; self.er, self.tand, self.sigma = eps_r, tand, sigma
         self.ports = g['ports']
         polys = [shape(p) for p in g['polys']]
+        from shapely.ops import unary_union
+        self.board = unary_union(polys)   # metal on the board (the feed-line extensions outside are not part of it)
         wmin = min(p['width'] for p in self.ports)
         lam_g = 3e8 / fmax / np.sqrt((eps_r + 1) / 2)
         self.edge_cell = edge_cell or min(wmin / 3, 3 * self.h)
@@ -183,7 +185,7 @@ class Model:
             E, coef, _ = resid(gam, *data[k])
             A[k] = coef[0]; B[k] = -coef[1]
         S = B @ np.linalg.inv(A)
-        self._last_gam_w = gam_w
+        self._last_gam_w = gam_w; self._last_AB = (A, B)
         return S, np.array(gams)
 
 

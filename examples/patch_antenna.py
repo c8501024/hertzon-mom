@@ -1,4 +1,4 @@
-"""Inset-fed rectangular patch antenna for 2.45 GHz on 1.6 mm FR4, with a sweep over the inset depth.
+"""Inset-fed rectangular patch antenna for 2.45 GHz on 1.6 mm FR4: inset-depth sweep, then gain and pattern.
 
 The patch size comes from the usual transmission-line model; the inset depth that matches the 50-ohm feed is
 found by simulation, which is where a fast planar solver pays off: every design point is a full-wave sweep.
@@ -9,7 +9,8 @@ import os, sys, time
 import numpy as np
 here = os.path.dirname(os.path.abspath(__file__)); sys.path.insert(0, os.path.join(here, '..'))
 from shapely.geometry import box, mapping
-from hertzon_mom import sweep, write_touchstone, zc_hj
+from hertzon_mom import sweep, write_touchstone, zc_hj, Model
+from hertzon_mom.farfield import antenna_parameters
 
 C0 = 299792458.0
 F0, ER, TAND, H = 2.45e9, 4.4, 0.02, 1.6e-3
@@ -64,12 +65,17 @@ def main():
     bw = f[s11 < -10]
     print(f'best inset {best*1e3:.1f} mm: {s11.min():.1f} dB at {f[s11.argmin()]/1e9:.3f} GHz, '
           f'-10 dB band {bw.min()/1e9:.3f}-{bw.max()/1e9:.3f} GHz' if len(bw) else '', f'(all designs {time.time()-t_all:.0f} s)')
+    f_res = f[s11.argmin()]
+    ant = antenna_parameters(info['model'], f_res)
+    print(f'at {f_res/1e9:.3f} GHz: directivity {ant["max_directivity_dBi"]:.1f} dBi, gain {ant["max_gain_dBi"]:.1f} dBi, '
+          f'realized gain {ant["max_realized_gain_dBi"]:.1f} dBi, radiation efficiency {100*ant["radiation_efficiency"]:.0f} %')
     try:
         import matplotlib; matplotlib.use('Agg'); import matplotlib.pyplot as plt
         from matplotlib.patches import Polygon as Poly
     except ImportError:
         return
-    fig, (a0, a1) = plt.subplots(1, 2, figsize=(10, 4), gridspec_kw={'width_ratios': [1, 1.6]})
+    fig = plt.figure(figsize=(13, 4)); a0 = fig.add_subplot(1, 3, 1); a1 = fig.add_subplot(1, 3, 2)
+    a2 = fig.add_subplot(1, 3, 3, projection='polar')
     g = geometry(best); xy = np.array(g['polys'][0]['coordinates'][0]) * 1e3
     a0.add_patch(Poly(xy, closed=True, fc='#c98a3c', ec='k')); a0.set_aspect('equal'); a0.autoscale()
     a0.annotate('port', (0, 0), (8, -4), fontsize=8, arrowprops={'arrowstyle': '->'})
@@ -78,6 +84,14 @@ def main():
         a1.plot(ff / 1e9, s, lw=2 if k == best else 1, label=f'inset {k*1e3:.0f} mm')
     a1.axhline(-10, color='0.6', ls=':'); a1.set_xlabel('f (GHz)'); a1.set_ylabel('|S11| (dB)'); a1.grid(alpha=.3)
     a1.legend(fontsize=8); a1.set_title('2.45 GHz patch, 1.6 mm FR4')
+    th = ant['theta']; g = ant['gain_dBi']; ip = {n: int(np.argmin(abs(ant['phi'] - a))) for n, a in (('H', 0), ('E', np.pi / 2))}
+    for n, sty in (('E', 'C3'), ('H', 'C0')):
+        cut = np.concatenate([g[::-1, (ip[n] + len(ant['phi']) // 2) % (len(ant['phi']) - 1)], g[1:, ip[n]]])
+        ang = np.concatenate([-th[::-1], th[1:]])
+        a2.plot(ang, np.maximum(cut, -20), sty, label=f'{n}-plane')
+    a2.set_theta_zero_location('N'); a2.set_thetamin(-90); a2.set_thetamax(90); a2.set_rlim(-20, 8)
+    a2.set_title(f'gain (dBi) at {f_res/1e9:.2f} GHz, efficiency {100*ant["radiation_efficiency"]:.0f} %', fontsize=9)
+    a2.legend(fontsize=8, loc='lower left')
     fig.tight_layout(); fig.savefig(os.path.join(out, 'patch_antenna.png'), dpi=110)
 
 

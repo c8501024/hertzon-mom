@@ -17,6 +17,9 @@ filters, couplers and feed networks with full electromagnetic coupling in second
 - **Mixed-potential integral equation with RWG basis functions** on a triangular mesh (gmsh). Analytic potential
   integrals handle the singular near terms. The frequency-independent part is computed only once.
 - **Losses:** conductor loss through the surface impedance, dielectric loss through the loss tangent.
+- **Far field:** radiation pattern, directivity, gain, realized gain and radiation efficiency over the infinite
+  ground plane (`hertzon_mom.farfield.antenna_parameters`). The accepted power is taken from the port waves, so
+  the gain includes conductor, dielectric and surface-wave loss.
 - **Ports:** each port is a feed line driven by a delta gap. The line current is fitted to forward and backward
   waves with a common propagation constant, and the reference plane is moved back to the board edge. S-parameters
   are renormalised to 50 Ω.
@@ -62,7 +65,9 @@ hertzon-mom examples/geometry/edge.json --er 3.66 --tand 0.0037 --sigma 5.8e7 \
 `examples/patch_antenna.py` builds an inset-fed patch for 2.45 GHz on 1.6 mm FR4. It takes the size from the
 transmission-line model and then sweeps the inset depth. Each of the six designs is a full-wave sweep of about
 1,800 unknowns and takes 2–3 s, so the whole study runs in about 25 s on four CPU cores. The best inset (9 mm)
-reaches −20 dB at 2.450 GHz, with a −10 dB band from 2.425 to 2.470 GHz.
+reaches −20 dB at 2.450 GHz, with a −10 dB band from 2.425 to 2.470 GHz. At resonance the directivity is
+6.4 dBi and the gain 2.3 dBi. The radiation efficiency is 40 %, mostly because of the FR4 loss: without loss
+it is 97 %, and the remaining 3 % goes into surface waves.
 
 ![Inset-fed patch antenna, inset sweep](docs/img/patch_antenna.png)
 
@@ -77,7 +82,7 @@ f, S, info = sweep(geo, eps_r=4.4, tand=0.02, sigma=5.8e7, fmin=2.1e9, fmax=2.8e
 ```
 
 As with every 2.5D model, the substrate and the ground are infinite here. A real board of finite size shifts the
-resonance slightly, and radiation pattern and efficiency are not computed yet.
+resonance slightly, radiates into the lower half space and changes the pattern near the horizon.
 
 ### Geometry format
 
@@ -145,6 +150,7 @@ hertzon_mom/
   integrals.py  analytic triangle potentials, numba matrix fill, near-pair precomputation
   mesh.py       gmsh triangulation, feed lines, delta gaps, slot refinement, RWG bookkeeping
   solver.py     Model, port wave fit, reduced-basis sweep, GPU/CPU LU
+  farfield.py   radiation pattern, gain, directivity and efficiency
   io.py         geometry loader, Touchstone writer, one-call sweep
   cli.py        command line
 examples/       geometries, FEM reference data, run_examples.py, patch_antenna.py
