@@ -1,7 +1,8 @@
 """Mixed-potential Green's functions of a layered stack over a ground plane, for horizontal currents on any interface.
 
-Stack: ground plane at z = 0, dielectric layers bottom-up (thickness, eps_r, tan delta), air half-space on top.
-Metal may sit on any interface above the ground (interface i is the top of layer i, i = 1..N).
+Stack: ground plane at z = 0, dielectric layers bottom-up (thickness, eps_r, tan delta), air half-space on top
+or a top ground plane; further solid ground planes may sit on inner interfaces. Metal may sit on any other
+interface (interface i is the top of layer i, i = 1..N).
 
 Spectral domain: transmission-line Green's functions (Michalski-Zheng formulation C). With u_i = sqrt(kr^2 - k_i^2),
 TE admittances are proportional to u_i, TM admittances to eps_i / u_i. For a unit shunt current at interface s,
@@ -9,10 +10,9 @@ v_h and v_e are the normalised voltages at interface o, and
 
     G_A^xx~ = mu0 * v_h,      eps0 * G_phi~ = (v_e + k0^2 v_h) / kr^2.
 
-Quasi-static parts are removed in closed form:
-  A:   exactly the direct term and the ground image (uniform mu), mu0/(4 pi) (1/R(|z-z'|) - 1/R(z+z')).
-  phi: the static spectral function is expanded in powers of exp(-kr t_i) (a multivariate image series); every
-       image with distance below d_max is extracted, sum c_n / (4 pi eps0 R(d_n)).
+Quasi-static parts are removed in closed form: the static spectral functions of both potentials are expanded in
+powers of exp(-kr t_i) (image series); every image with distance below d_max is extracted, sum c_n / R(d_n).
+With only the bottom ground this is exactly the direct term and the ground image for A.
 The smooth dynamic remainder is integrated numerically (Sommerfeld integral) and tabulated over rho.
 For a single layer this reproduces greens.SlabGreens.
 """
@@ -26,13 +26,20 @@ C0 = 1 / np.sqrt(MU0 * EPS0)
 
 
 class Stack:
-    def __init__(self, layers):
-        """layers: list of dicts {'h': thickness (m), 'er': eps_r, 'tand': loss tangent}, bottom (on ground) to top."""
+    def __init__(self, layers, planes=()):
+        """layers: list of dicts {'h': thickness (m), 'er': eps_r, 'tand': loss tangent}, bottom (on ground) to top.
+        planes: further interfaces that are solid, unbroken ground planes (infinite PEC), e.g. [N] for a top cover
+        (stripline) or an inner reference plane. Interface 0 (z = 0) is always ground; above the top is air unless N
+        is a plane. Metal on different sides of a plane does not couple."""
         self.t = np.array([float(l['h']) for l in layers])
         self.er = np.array([float(l['er']) for l in layers])
         self.tand = np.array([float(l.get('tand', 0.0)) for l in layers])
         self.z = np.concatenate([[0.0], np.cumsum(self.t)])       # interface heights, z[0] = ground
         self.N = len(layers)
+        self.planes = sorted(set([0] + [int(p) for p in planes]))
+        if any(p < 0 or p > self.N for p in self.planes):
+            raise ValueError('ground planes must be on interfaces 0..N')
+        self.covered = self.N in self.planes
 
     @property
     def eps(self):
@@ -48,60 +55,99 @@ class Stack:
             raise ValueError(f'z = {z} is not a metal interface of the stack')
         return i
 
-    # ---------------------------------------------------------------- spectral transmission-line Green's functions
+    def compartment(self, s):
+        """(lower plane, upper plane or None for air) enclosing metal interface s."""
+        if s in self.planes:
+            raise ValueError(f'interface {s} is a ground plane, not a metal layer')
+        lo = max(p for p in self.planes if p < s)
+        hi = [p for p in self.planes if p > s]
+        return lo, (hi[0] if hi else None)
+
+    def plane_below(self, s):
+        return self.compartment(s)[0]
+
+    # ---------------------------------------------------------------- transmission-line recursion (generic algebra)
+    def _tl(self, o, s, Yc, Ya, ex, half, ops):
+        """Voltage at interface o for a unit shunt current at s, in reflection-coefficient form (numerically stable
+        also as an image series: every denominator is 1 - (something with reflection coefficients below 1)).
+
+        Yc[j]: characteristic admittance of layer j (0-based, between interfaces j and j+1), Ya: air admittance,
+        ex[j] = exp(-2 u_j t_j), half[j] = exp(-u_j t_j). ops = (add, sub, mul, inv, const). Reflections are in
+        admittance form: Y = Yc (1 + R) / (1 - R); a ground plane has R = +1.
+        """
+        add, sub, mul, inv, const = ops
+        lo, hi = self.compartment(s)
+        if o <= lo or (hi is not None and o >= hi):
+            return None                                           # separated by a ground plane
+        top = self.N if hi is None else hi
+
+        def kk(a, b):                                             # (a - b) / (a + b)
+            return mul(sub(a, b), inv(add(a, b)))
+
+        def refl(k, R):                                           # (k + R) / (1 + k R)
+            return mul(add(k, R), inv(add(const(1), mul(k, R))))
+        # looking down, at the bottom (rb) and at the top (Rd = rb * ex) of each layer j in the compartment
+        rb, Rd = {}, {}
+        for j in range(lo, top):
+            rb[j] = const(1.0) if j == lo else refl(kk(Yc[j - 1], Yc[j]), Rd[j - 1])
+            Rd[j] = mul(rb[j], ex[j])
+        # looking up, at the top (rt) and at the bottom (Ru = rt * ex) of each layer j
+        rt, Ru = {}, {}
+        for j in range(top - 1, lo - 1, -1):
+            if j == top - 1:
+                rt[j] = const(1.0) if hi is not None else kk(Ya, Yc[j])
+            else:
+                rt[j] = refl(kk(Yc[j + 1], Yc[j]), Ru[j + 1])
+            Ru[j] = mul(rt[j], ex[j])
+        a, R_d = Yc[s - 1], Rd[s - 1]
+        if s == top:                                              # air directly above (hi is None here)
+            b, R_u = Ya, const(0.0)
+        else:
+            b, R_u = Yc[s], Ru[s]
+        K = kk(a, b)
+        X = sub(mul(R_d, R_u), mul(K, sub(R_d, R_u)))
+        v = mul(mul(sub(const(1), R_d), sub(const(1), R_u)), inv(mul(add(a, b), sub(const(1), X))))
+        if o > s:
+            for j in range(s, o):                                 # up through layer j
+                v = mul(v, mul(mul(half[j], sub(const(1), rt[j])), inv(sub(const(1), Ru[j]))))
+        elif o < s:
+            for j in range(s - 1, o - 1, -1):                     # down through layer j
+                v = mul(v, mul(mul(half[j], sub(const(1), rb[j])), inv(sub(const(1), Rd[j]))))
+        return v
+
     def tl_voltages(self, kr, k0, o, s):
         """Normalised (v_h, v_e) at interface o for a unit shunt current at interface s; kr array (complex ok).
 
         Normalisation: TE admittance u_i, TM admittance eps_i/u_i, so v_h has units 1/u and v_e units u.
+        Zero if a ground plane separates o and s.
         """
         kr = np.asarray(kr, complex)
         eps = self.eps
-        u = [np.sqrt(kr * kr - k0 * k0 * e) for e in eps]                         # layers
-        u0 = np.sqrt(kr * kr - k0 * k0)                                            # air
+        u = [np.sqrt(kr * kr - k0 * k0 * e) for e in eps]
+        u0 = np.sqrt(kr * kr - k0 * k0)
+        ex = [np.exp(-2 * ui * ti) for ui, ti in zip(u, self.t)]
+        half = [np.exp(-ui * ti) for ui, ti in zip(u, self.t)]
+        ops = (lambda a, b: a + b, lambda a, b: a - b, lambda a, b: a * b, lambda a: 1.0 / a, lambda c: c)
         out = []
         for mode in ('h', 'e'):
             Yc = [ui if mode == 'h' else e / ui for ui, e in zip(u, eps)]
             Ya = u0 if mode == 'h' else 1.0 / u0
-            ex = [np.exp(-2 * ui * ti) for ui, ti in zip(u, self.t)]
-            # admittance looking down from each interface (ground short)
-            Yd = [None] * (self.N + 1)
-            for i in range(1, self.N + 1):
-                c, e2 = Yc[i - 1], ex[i - 1]
-                if i == 1:
-                    Yd[i] = c * (1 + e2) / (1 - e2)
-                else:
-                    G = (c - Yd[i - 1]) / (c + Yd[i - 1])
-                    Yd[i] = c * (1 - G * e2) / (1 + G * e2)
-            # admittance looking up from each interface (air on top)
-            Yu = [None] * (self.N + 1)
-            Yu[self.N] = Ya
-            for i in range(self.N - 1, 0, -1):
-                c, e2 = Yc[i], ex[i]                     # layer i+1 sits between interfaces i and i+1
-                G = (c - Yu[i + 1]) / (c + Yu[i + 1])
-                Yu[i] = c * (1 - G * e2) / (1 + G * e2)
-            v = 1.0 / (Yu[s] + Yd[s])
-            if o > s:
-                for i in range(s + 1, o + 1):            # through layer i, from interface i-1 up to i
-                    r = Yu[i] / Yc[i - 1]
-                    v = v * 2 * np.exp(-u[i - 1] * self.t[i - 1]) / ((1 + r) + (1 - r) * ex[i - 1])
-            elif o < s:
-                for i in range(s, o, -1):                # through layer i, from interface i down to i-1
-                    r = Yd[i - 1] / Yc[i - 1]
-                    v = v * 2 * np.exp(-u[i - 1] * self.t[i - 1]) / ((1 + r) + (1 - r) * ex[i - 1])
-            out.append(v)
+            v = self._tl(o, s, Yc, Ya, ex, half, ops)
+            out.append(np.zeros_like(kr) if v is None else v)
         return out[0], out[1]
 
-    # ---------------------------------------------------------------- static image series for the scalar potential
-    def static_images(self, o, s, d_max=None, tol=1e-9, max_terms=400):
-        """Static eps0*G_phi~ * kr = sum_n c_n exp(-kr d_n); returns (d_n, c_n) with d_n <= d_max.
+    # ---------------------------------------------------------------- static image series (both potentials)
+    def static_images(self, o, s, mode='e', d_max=None, tol=1e-9, max_terms=400):
+        """Static spectral function times kr as an image series sum_n c_n exp(-kr d_n), d_n <= d_max.
 
+        mode 'e': eps0 * G_phi~ * kr (scalar potential); mode 'h': G_A~ * kr / mu0 (vector potential).
         Series are kept as {distance: coefficient}: products of exp(-kr d) only add distances, so equal distances
         merge at every step and the expansion stays small.
         """
         if d_max is None:
-            d_max = 8 * self.z[-1]
-        t = self.t; eps = self.er * (1 - 1j * self.tand)
-        nv = self.N; lim = d_max * 1.001; q = 1e-12
+            d_max = 40 * self.z[-1]
+        t = self.t; eps = self.eps
+        lim = d_max * 1.001; q = 1e-12
 
         def key(d):
             return round(d / q) * q
@@ -114,8 +160,7 @@ class Stack:
                     if d > lim:
                         continue
                     k = key(d); r[k] = r.get(k, 0) + va * vb
-            m = max((abs(v) for v in r.values()), default=0)
-            return {k: v for k, v in r.items() if abs(v) > tol * 1e-3 * m}
+            return {k: v for k, v in r.items() if abs(v) > 1e-14}
 
         def add(a, b, sb=1.0):
             r = dict(a)
@@ -126,12 +171,9 @@ class Stack:
         def const(c):
             return {0.0: complex(c)}
 
-        def mono(i, p, c=1.0):
-            return {key(p * t[i]): complex(c)}
-
         def inv(a):
             c0 = a.get(0.0, 0)
-            rest = {k: -v / c0 for k, v in a.items() if k != 0.0}
+            rest = {k: -v / c0 for k, v in a.items() if k != 0.0 and abs(v) > 1e-14}
             out = const(1 / c0); term = const(1 / c0)
             for _ in range(int(d_max / t.min()) + 2):
                 term = mul(term, rest)
@@ -139,26 +181,12 @@ class Stack:
                     break
                 out = add(out, term)
             return out
-
-        def lin(c, Y, e2):
-            """c (1 - G e2) / (1 + G e2) with G = (c - Y) / (c + Y): input admittance of a line on load Y."""
-            G = mul(add(c, Y, -1), inv(add(c, Y)))
-            return mul(mul(c, add(const(1), mul(G, e2), -1)), inv(add(const(1), mul(G, e2))))
-
-        # static TM: all u = kr, admittances eps_i (times 1/kr)
-        Yc = [const(e) for e in eps]
-        Yd = [None] * (nv + 1); Yu = [None] * (nv + 1)
-        Yd[1] = mul(mul(Yc[0], add(const(1), mono(0, 2))), inv(add(const(1), mono(0, 2), -1)))
-        for i in range(2, nv + 1):
-            Yd[i] = lin(Yc[i - 1], Yd[i - 1], mono(i - 1, 2))
-        Yu[nv] = const(1.0)
-        for i in range(nv - 1, 0, -1):
-            Yu[i] = lin(Yc[i], Yu[i + 1], mono(i, 2))
-        v = inv(add(Yu[s], Yd[s]))
-        steps = [(i, Yu[i]) for i in range(s + 1, o + 1)] if o > s else [(i, Yd[i - 1]) for i in range(s, o, -1)]
-        for i, YL in steps:
-            r = mul(YL, const(1 / eps[i - 1]))
-            v = mul(v, mul(mono(i - 1, 1, 2.0), inv(add(add(const(1), r), mul(add(const(1), r, -1), mono(i - 1, 2))))))
+        ops = (add, lambda a, b: add(a, b, -1.0), mul, inv, const)
+        ex = [{key(2 * ti): 1.0 + 0j} for ti in t]; half = [{key(ti): 1.0 + 0j} for ti in t]
+        Yc = [const(1.0) if mode == 'h' else const(e) for e in eps]
+        v = self._tl(o, s, Yc, const(1.0), ex, half, ops)
+        if v is None:
+            return np.zeros(0), np.zeros(0, complex)
         d = np.array(sorted(v)); c = np.array([v[x] for x in d], complex)
         keep = (d <= d_max) & (abs(c) > tol * abs(c).max())
         d, c = d[keep], c[keep]
@@ -174,18 +202,18 @@ class LayeredGreens:
         self.stack, self.f, self.o, self.s = stack, f, o, s
         self.w = 2 * np.pi * f; self.k0 = self.w / C0
         zo, zs = stack.z[o], stack.z[s]
-        self.a_d = np.array([abs(zo - zs), zo + zs]); self.a_c = np.array([1, -1], complex) * MU0 / (4 * np.pi)
-        sd, sc = images if images is not None else stack.static_images(o, s)
-        self._sd, self._sc = sd, sc
-        self.q_d = sd; self.q_c = 2 * sc / (4 * np.pi * EPS0)
+        if images is None:
+            images = (stack.static_images(o, s, 'h'), stack.static_images(o, s, 'e'))
+        (self._ad, self._ac), (self._sd, self._sc) = images
+        self.a_d = self._ad; self.a_c = MU0 * 2 * self._ac / (4 * np.pi)
+        self.q_d = self._sd; self.q_c = 2 * self._sc / (4 * np.pi * EPS0)
         self.dz = abs(zo - zs)
         self._tabulate(rho_max)
 
     def _spec(self, kr):
         st = self.stack; k0 = self.k0
         vh, ve = st.tl_voltages(kr, k0, self.o, self.s)
-        zo, zs = st.z[self.o], st.z[self.s]
-        vh_qs = (np.exp(-kr * abs(zo - zs)) - np.exp(-kr * (zo + zs))) / (2 * kr)
+        vh_qs = (np.exp(-np.outer(kr.ravel(), self._ad)) @ self._ac).reshape(kr.shape) / kr
         RA = vh - vh_qs
         Rq = (ve + k0 * k0 * vh) / (kr * kr) - (np.exp(-np.outer(kr.ravel(), self._sd)) @ self._sc).reshape(kr.shape) / kr
         return RA, Rq
@@ -246,3 +274,56 @@ class LayeredGreens:
         rA = np.interp(r, self.tab_rho, self.remA.real) + 1j * np.interp(r, self.tab_rho, self.remA.imag)
         rq = np.interp(r, self.tab_rho, self.remq.real) + 1j * np.interp(r, self.tab_rho, self.remq.imag)
         return qsA + rA, qsq + rq
+
+
+def _F2(u, a):
+    """Second antiderivative of ln(u^2 + a^2) (even in u)."""
+    u = np.abs(u)
+    return 2 * a * u * np.arctan(u / a) - 1.5 * u * u + 0.5 * (u * u - a * a) * np.log(u * u + a * a)
+
+
+def _G2(u):
+    """Second antiderivative of ln(u^2) = 2 ln|u| (even in u)."""
+    u = np.abs(u)
+    with np.errstate(divide='ignore', invalid='ignore'):
+        return np.where(u > 0, u * u * (np.log(np.where(u > 0, u, 1)) - 1.5), 0.0)
+
+
+def _cells2(F, a1, b1, a2, b2):
+    """int_{a1}^{b1} int_{a2}^{b2} f(x - x') dx' dx from the second antiderivative F of f."""
+    return -(F(b1 - b2) - F(b1 - a2) - F(a1 - b2) + F(a1 - a2))
+
+
+def strip_capacitance(stack, s, w, eps=None, n=60):
+    """Static capacitance per unit length (F/m) of a zero-thickness strip of width w on interface s against the
+    ground planes of its compartment, by a spectral-domain Galerkin solution with pulse charge cells (cosine-spaced
+    towards the edges). eps: optional permittivities replacing the stack's (e.g. all ones for the air line)."""
+    st = stack if eps is None else Stack([{'h': t, 'er': e} for t, e in zip(stack.t, eps)], planes=stack.planes[1:])
+    xe = -w / 2 * np.cos(np.pi * np.arange(n + 1) / n); A, B = xe[:-1], xe[1:]
+    lo, hi = st.compartment(s)
+    ea = st.er[s - 1]; eb = 1.0 if s == st.N else st.er[s]
+    cinf = 1.0 / (ea + eb)                           # eps0 * phi~ -> cinf / k for large k
+    tmin = st.t[lo:(hi if hi is not None else st.N)].min()
+    a = 2 * tmin
+    # analytic part: cinf (1 - exp(-a k)) / k  <->  cinf / (2 pi) * ln(1 + a^2 / x^2)
+    Ai, Bi, Aj, Bj = A[:, None], B[:, None], A[None, :], B[None, :]
+    P = cinf / (2 * np.pi) * (_cells2(lambda u: _F2(u, a), Ai, Bi, Aj, Bj) - _cells2(_G2, Ai, Bi, Aj, Bj))
+    # smooth spectral remainder, decays like exp(-a k)
+    K = 60 / a; xg, wg = np.polynomial.legendre.leggauss(16)
+    npan = int(np.ceil(K * w / np.pi)) + 40
+    e = K * np.linspace(0, 1, npan + 1) ** 2
+    k = ((e[:-1, None] + e[1:, None]) / 2 + (e[1:, None] - e[:-1, None]) / 2 * xg).ravel()
+    wk = ((e[1:, None] - e[:-1, None]) / 2 * wg).ravel()
+    _, ve = st.tl_voltages(k + 0j, 0.0, s, s)
+    R = (ve / k ** 2).real - cinf * (1 - np.exp(-a * k)) / k
+    Fk = (np.exp(-1j * np.outer(A, k)) - np.exp(-1j * np.outer(B, k))) / (1j * k)
+    P += ((Fk * (R * wk)) @ Fk.conj().T).real / np.pi
+    q = np.linalg.solve(P, B - A)                    # potential 1 V (times eps0) on every cell
+    return EPS0 * np.sum(q * (B - A))
+
+
+def line_params(stack, s, w):
+    """Quasi-TEM parameters of a strip of width w on interface s: (Z_air, eps_eff_static, Zc_static)."""
+    C = strip_capacitance(stack, s, w); C0 = strip_capacitance(stack, s, w, eps=np.ones(stack.N))
+    z_air = np.sqrt(MU0 * EPS0) / C0                  # Z = 1 / (c0 C0) for the air-filled line
+    return z_air, C / C0, z_air / np.sqrt(C / C0)

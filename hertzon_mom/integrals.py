@@ -71,11 +71,12 @@ def gram(mesh):
 
 
 @nb.njit(parallel=True, cache=True)
-def near_qs(P, area, cent, diam, q7, w7, lay, pid, a_d, a_c, q_n, q_d, q_c, near_fac, ptr, qidx):
+def near_qs(P, area, cent, diam, q7, w7, lay, pid, a_n, a_d, a_c, q_n, q_d, q_c, near_fac, ptr, qidx):
     """Frequency-independent quasi-static near-pair integrals (analytic inner, 7-pt outer). CSR by obs triangle.
 
-    lay (Nt,) metal layer of each triangle, pid[la, lb] the layer-pair index into a_d/a_c (npair, 2) and the
-    image lists q_d/q_c (npair, M) with q_n[pair] valid entries.
+    lay (Nt,) metal layer of each triangle, pid[la, lb] the layer-pair index into the image lists of the vector
+    potential a_d/a_c (npair, MA, a_n[pair] valid) and of the scalar potential q_d/q_c (npair, M, q_n[pair] valid).
+    Images far from the source triangle (distance > 2 diameters) use a 7-point rule, beyond 8 diameters the centroid.
     """
     Nt = P.shape[0]; npairs = qidx.shape[0]
     PAo = np.zeros((npairs, 3, 3), np.complex128); PQo = np.zeros(npairs, np.complex128)
@@ -86,9 +87,20 @@ def near_qs(P, area, cent, diam, q7, w7, lay, pid, a_d, a_c, q_n, q_d, q_c, near
                 x0 = q7[k, 0] * P[p, 0, 0] + q7[k, 1] * P[p, 1, 0] + q7[k, 2] * P[p, 2, 0]
                 y0 = q7[k, 0] * P[p, 0, 1] + q7[k, 1] * P[p, 1, 1] + q7[k, 2] * P[p, 2, 1]
                 I0A = 0.0 + 0.0j; IxA = 0.0 + 0.0j; IyA = 0.0 + 0.0j; I0q = 0.0 + 0.0j
-                for m in range(a_d.shape[1]):
-                    I0, Ix, Iy = tri_pot(P[q], x0, y0, a_d[pr, m])
-                    I0A += a_c[pr, m] * I0; IxA += a_c[pr, m] * (Ix + x0 * I0); IyA += a_c[pr, m] * (Iy + y0 * I0)
+                for m in range(a_n[pr]):
+                    dm = a_d[pr, m]; cm = a_c[pr, m]
+                    if m >= 2 and dm > 2.0 * diam[q]:            # direct term and first image always analytic
+                        # smooth kernel: I0 = int 1/R, Ix/Iy = int x'/R, y'/R by quadrature
+                        s0 = 0.0; sx = 0.0; sy = 0.0
+                        for kk in range(7):
+                            xs = q7[kk, 0] * P[q, 0, 0] + q7[kk, 1] * P[q, 1, 0] + q7[kk, 2] * P[q, 2, 0]
+                            ys = q7[kk, 0] * P[q, 0, 1] + q7[kk, 1] * P[q, 1, 1] + q7[kk, 2] * P[q, 2, 1]
+                            g = w7[kk] / np.sqrt((x0 - xs) ** 2 + (y0 - ys) ** 2 + dm * dm)
+                            s0 += g; sx += g * xs; sy += g * ys
+                        I0A += cm * area[q] * s0; IxA += cm * area[q] * sx; IyA += cm * area[q] * sy
+                    else:
+                        I0, Ix, Iy = tri_pot(P[q], x0, y0, dm)
+                        I0A += cm * I0; IxA += cm * (Ix + x0 * I0); IyA += cm * (Iy + y0 * I0)
                 # distant images: the 1/R kernel is smooth over the source triangle -> 6-point rule
                 for m in range(q_n[pr]):
                     dm = q_d[pr, m]; cm = q_c[pr, m]

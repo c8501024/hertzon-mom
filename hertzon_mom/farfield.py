@@ -41,6 +41,8 @@ def far_field(model, f, X, theta, phi):
         pts, w, J = _current_samples(model, X)
         return far_field_from_currents(pts, w, J, f, model.er, model.tand, model.h, theta, phi)
     st = model.stack; k0 = 2 * np.pi * f / C0; w_ = 2 * np.pi * f
+    if st.covered:
+        raise ValueError('the stack has a top ground plane: nothing radiates')
     T, Fp = np.meshgrid(theta, phi, indexing='ij')
     st_, ct = np.sin(T).ravel(), np.cos(T).ravel(); cp, sp = np.cos(Fp).ravel(), np.sin(Fp).ravel()
     kx, ky = k0 * st_ * cp, k0 * st_ * sp

@@ -4,7 +4,7 @@ import numpy as np
 import scipy.linalg as sla
 from shapely.geometry import shape
 from .greens import SlabGreens, MU0, EPS0, C0
-from .stack import Stack, LayeredGreens
+from .stack import Stack, LayeredGreens, line_params
 from . import mesh as M
 from . import integrals as F
 
@@ -34,17 +34,20 @@ def _vseg(rho, a1, b1, a2, b2):
     return P(b1 - a2) + P(a1 - b2) - P(b1 - b2) - P(a1 - a2)
 
 
-def via_wall_inductance(mesh, zr, ngauss=4):
+def via_wall_inductance(mesh, zr, ngauss=4, planes=None, nimg=20):
     """Partial inductance between the vertical via-wall strips (uniform current density 1 A/m along each strip).
 
-    zr (nv, 2): bottom and top height of each strip (a scalar h means 0..h for all). Vertical currents above a ground plane: the source plus its
-    image (same direction, mirrored in z). The dielectrics do not change mu, and a uniform vertical current carries
-    no charge along its length, so this is its only term; the coupling to horizontal currents is neglected.
+    zr (nv, 2): bottom and top height of each strip (a scalar h means 0..h for all). planes: (z_low, z_high or None)
+    of the ground planes around the vias; default the ground at z = 0 and air above. Vertical currents between
+    ground planes: the source plus its images (same direction, mirrored in z; a periodic series with a top plane).
+    The dielectrics do not change mu, and a uniform vertical current carries no charge along its length, so this is
+    its only term; the coupling to horizontal currents is neglected.
     """
     ve = mesh.via_edges; a = mesh.nodes[mesh.edge_nodes[ve, 0]]; b = mesh.nodes[mesh.edge_nodes[ve, 1]]
     ell = np.linalg.norm(b - a, axis=1)
     if np.isscalar(zr):
         zr = np.tile([0.0, zr], (len(ve), 1))
+    zl, zu = planes if planes is not None else (0.0, None)
     xg, wg = np.polynomial.legendre.leggauss(ngauss); t = (xg + 1) / 2; wg = wg / 2
     pts = a[:, None, :] + t[None, :, None] * (b - a)[:, None, :]          # (nv, ng, 2)
     wts = wg[None, :] * ell[:, None]
@@ -52,7 +55,10 @@ def via_wall_inductance(mesh, zr, ngauss=4):
     rho = np.sqrt(np.sum(d ** 2, -1) + (ell[:, None, None, None] * ell[None, :, None, None]) / 16)
     lo1, hi1 = zr[:, 0][:, None, None, None], zr[:, 1][:, None, None, None]
     lo2, hi2 = zr[:, 0][None, :, None, None], zr[:, 1][None, :, None, None]
-    K = _vseg(rho, lo1, hi1, lo2, hi2) + _vseg(rho, lo1, hi1, -hi2, -lo2)
+    shifts = [0.0] if zu is None else [2 * n * (zu - zl) for n in range(-nimg, nimg + 1)]
+    K = 0
+    for sh in shifts:
+        K = K + _vseg(rho, lo1, hi1, lo2 + sh, hi2 + sh) + _vseg(rho, lo1, hi1, 2 * zl - hi2 + sh, 2 * zl - lo2 + sh)
     return MU0 / (4 * np.pi) * np.einsum('mk,nl,mnkl->mn', wts, wts, K)
 
 
@@ -71,7 +77,7 @@ class Model:
         self.sigma = sigma
         self.ports = g['ports']
         if 'stack' in g:
-            self.stack = Stack(g['stack'])
+            self.stack = Stack(g['stack'], planes=g.get('planes', ()))
             layers = g['layers']
             self.legacy = False
         else:
@@ -82,22 +88,31 @@ class Model:
         st = self.stack
         self.layer_names = [l['name'] for l in layers]
         self.layer_if = np.array([int(l['interface']) if 'interface' in l else st.interface(l['z']) for l in layers])
+        for li in self.layer_if:
+            st.compartment(li)                     # raises if a metal layer sits on a ground plane
         if len(set(self.layer_if)) != len(self.layer_if):
             raise ValueError('two metal layers on the same interface')
         for p in self.ports:
             p['_layer'] = self.layer_names.index(p['layer']) if 'layer' in p else 0
+        self._zc = None if self.legacy else np.array([line_params(st, self.layer_if[p['_layer']], p['width'])[2] for p in self.ports])
         # legacy attributes (single layer); for stacks: smallest dielectric thickness / largest eps for sizing
-        self.h = float(st.t.min())
+        # sizing: dielectric layers that touch a metal layer, and all layers of the compartments that hold metal
+        near = set(); comp = set()
+        for li in self.layer_if:
+            lo, hi = st.compartment(li); near.add(li - 1)
+            if li < st.N and li not in st.planes: near.add(li)
+            comp.update(range(lo, hi if hi is not None else st.N))
+        self.h = float(st.t[sorted(near)].min()); self._er_comp = float(st.er[sorted(comp)].max())
         if self.legacy:
             self.er, self.tand = eps_r, tand
         else:
-            self.er, self.tand = float(st.er.max()), 0.0
+            self.er, self.tand = self._er_comp, 0.0
         from shapely.ops import unary_union
         lay_polys = [[shape(p) for p in l['polys']] for l in layers]
         self.board_layers = [unary_union(lp) for lp in lay_polys]
         self.board = self.board_layers[0] if self.legacy else unary_union(self.board_layers)
         wmin = min(p['width'] for p in self.ports)
-        er_max = float(st.er.max())
+        er_max = self._er_comp
         lam_g = 3e8 / fmax / np.sqrt((er_max + 1) / 2)
         self.edge_cell = edge_cell or min(wmin / 3, 3 * self.h)
         self.max_cell = max_cell or lam_g / 15
@@ -117,6 +132,8 @@ class Model:
             b = v.get('to', 'ground'); b = -1 if b == 'ground' else self.layer_names.index(b)
             if b >= 0 and self.layer_if[b] > self.layer_if[a]:
                 a, b = b, a
+            if b >= 0 and st.compartment(self.layer_if[a]) != st.compartment(self.layer_if[b]):
+                raise ValueError('a via cannot pass through a solid ground plane (use an antipad layer instead)')
             vias.append((v, a, b))
         meshes = []
         for li in range(len(layers)):
@@ -141,9 +158,13 @@ class Model:
         self.gap = [m.gap_edges(k, layer=p['_layer']) for k, p in enumerate(self.ports)]
         self.G = F.gram(m) if sigma else None
         if len(m.via_edges):
+            comp = set(st.compartment(self.layer_if[a]) for _, a, _ in vias)
+            if len(comp) > 1:
+                raise ValueError('vias in different ground-plane compartments are not supported yet')
+            zl, zu = [st.z[c] if c is not None else None for c in comp.pop()]
             zt = st.z[self.layer_if[[vias[k][1] for k in m.via_of_edge]]]
-            zb = np.array([st.z[self.layer_if[vias[k][2]]] if vias[k][2] >= 0 else 0.0 for k in m.via_of_edge])
-            self.Lv = via_wall_inductance(m, np.c_[zb, zt])
+            zb = np.array([st.z[self.layer_if[vias[k][2]]] if vias[k][2] >= 0 else zl for k in m.via_of_edge])
+            self.Lv = via_wall_inductance(m, np.c_[zb, zt], planes=(zl, zu))
         else:
             self.Lv = None
         t = time.time()
@@ -155,37 +176,41 @@ class Model:
         self._qs_consts()
         self.near_fac = 3.0
         self.ptr, self.qidx = F.near_pairs(m.cent, m.diam, self.near_fac)
-        self.PAn, self.PQn = F.near_qs(self.P, m.area, m.cent, m.diam, F.Q7, F.W7, m.lay, self.pid, self.a_d, self.a_c,
+        self.PAn, self.PQn = F.near_qs(self.P, m.area, m.cent, m.diam, F.Q7, F.W7, m.lay, self.pid, self.a_n, self.a_d, self.a_c,
                                        self.q_n, self.q_d, self.q_c, self.near_fac, self.ptr, self.qidx)
         self.t_pre = time.time() - t
         self._sampling()
 
     def _qs_consts(self):
-        """Quasi-static terms per layer pair: A direct + ground image, phi image series (closed form for one layer)."""
+        """Quasi-static image terms per layer pair (closed-form series for one layer)."""
         st = self.stack; npair = len(self.pairs)
-        self.a_d = np.zeros((npair, 2)); self.a_c = np.zeros((npair, 2), complex)
-        qd, qc = [], []
+        ad, ac, qd, qc = [], [], [], []
         self._images = []
         for k, (la, lb) in enumerate(self.pairs):
-            zo, zs = st.z[self.layer_if[la]], st.z[self.layer_if[lb]]
-            self.a_d[k] = [abs(zo - zs), zo + zs]; self.a_c[k] = np.array([1, -1]) * MU0 / (4 * np.pi)
+            o, s_ = self.layer_if[la], self.layer_if[lb]
             if self.legacy:
-                er = st.eps[0]; h = st.t[0]; K = (1 - er) / (1 + er); cq = 2 / (er + 1) / (4 * np.pi * EPS0)
+                h = st.t[0]
+                er = st.eps[0]; K = (1 - er) / (1 + er); cq = 2 / (er + 1) / (4 * np.pi * EPS0)
                 d, c = [0.0], [cq]; n = 1
                 while abs(K) ** (n - 1) > 1e-7 and n < 400:
                     d.append(2 * n * h); c.append(cq * (K - 1) * K ** (n - 1)); n += 1
-                d = np.array(d); c = np.array(c, complex)
+                ad.append(np.array([0.0, 2 * h])); ac.append(np.array([1, -1], complex) * MU0 / (4 * np.pi))
+                qd.append(np.array(d)); qc.append(np.array(c, complex))
                 self._images.append(None)
             else:
-                sd, sc = st.static_images(self.layer_if[la], self.layer_if[lb])
-                d, c = sd, 2 * sc / (4 * np.pi * EPS0)
-                self._images.append((sd, sc))
-            qd.append(d); qc.append(c)
-        M_ = max(len(d) for d in qd)
-        self.q_n = np.array([len(d) for d in qd], np.int64)
-        self.q_d = np.zeros((npair, M_)); self.q_c = np.zeros((npair, M_), complex)
-        for k in range(npair):
-            self.q_d[k, :self.q_n[k]] = qd[k]; self.q_c[k, :self.q_n[k]] = qc[k]
+                im = (st.static_images(o, s_, 'h'), st.static_images(o, s_, 'e'))
+                self._images.append(im)
+                ad.append(im[0][0]); ac.append(MU0 * 2 * im[0][1] / (4 * np.pi))
+                qd.append(im[1][0]); qc.append(2 * im[1][1] / (4 * np.pi * EPS0))
+
+        def pack(D, C):
+            n = np.array([len(d) for d in D], np.int64); Mx = max(1, n.max())
+            Dp = np.zeros((npair, Mx)); Cp = np.zeros((npair, Mx), complex)
+            for k in range(npair):
+                Dp[k, :n[k]] = D[k]; Cp[k, :n[k]] = C[k]
+            return n, Dp, Cp
+        self.a_n, self.a_d, self.a_c = pack(ad, ac)
+        self.q_n, self.q_d, self.q_c = pack(qd, qc)
 
     def greens(self, f):
         """Tabulated Green's functions for every layer pair at f."""
@@ -199,13 +224,11 @@ class Model:
 
     def port_zc(self, f, gam):
         """Line impedance of each port's feed line. Single layer: closed-form microstrip (frequency independent).
-        Stack: quasi-TEM Zc = Z_air(w, z) * k0 / beta with beta from the fitted propagation constant (the inductance
-        of a line does not depend on the dielectrics)."""
+        Stack: static quasi-TEM Zc = 1 / (c0 sqrt(C C_air)) from a 2D solution of the line cross-section in the stack
+        (microstrip, embedded line, stripline, line over an inner plane); equals the closed form for microstrip."""
         if self.legacy:
             return np.array([zc_hj(p['width'], self.h, self.er)[0] for p in self.ports])
-        k0 = 2 * np.pi * f / C0
-        return np.array([z_air(p['width'], self.stack.z[self.layer_if[p['_layer']]]) * k0 / gam[k].imag
-                         for k, p in enumerate(self.ports)])
+        return self._zc.copy()
 
     def _sampling(self):
         """Sparse matrices that map RWG coefficients to the inward line current at the fit cuts of each port."""
@@ -213,7 +236,8 @@ class Model:
         m = self.mesh; self.samp = []
         for k, p in enumerate(self.ports):
             on = np.where(m.lay == p['_layer'])[0]; Pn = m.nodes[m.tris[on]]
-            hp = self.stack.z[self.layer_if[p['_layer']]]
+            li = self.layer_if[p['_layer']]
+            hp = self.stack.z[li] - self.stack.z[self.stack.plane_below(li)]
             w = p['width']; mg = max(3 * w, 6 * hp); sg = self.feed_len - 0.4 * w
             s = np.linspace(mg, sg - mg, 41); u = (np.arange(60) + 0.5) / 60 - 0.5
             rows, cols, vals = [], [], []

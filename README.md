@@ -13,7 +13,8 @@ filters, couplers and feed networks with full electromagnetic coupling in second
 ## What it does
 
 - **Exact layered-medium Green's functions** for a stack of dielectric layers on a ground plane, with complex
-  permittivity and metal on any interface. The quasi-static part (direct term, ground image and the image series
+  permittivity and metal on any interface. Further solid ground planes can sit on any interface: a top plane
+  gives stripline, an inner plane a reference plane that shields everything below it. The quasi-static part (direct term, ground image and the image series
   of the scalar potential) is extracted in closed form; the smooth Sommerfeld remainder is integrated numerically
   and tabulated over distance. For a single layer the image series is the classic closed form.
 - **Mixed-potential integral equation with RWG basis functions** on a triangular mesh (gmsh). Analytic potential
@@ -33,6 +34,9 @@ filters, couplers and feed networks with full electromagnetic coupling in second
   one port with the other ports matched, the current through each via, a colour plot with arrows, and VTK
   export. Field names follow Hertzon: `ComplexMag_J` is the phase-independent magnitude, `Mag_J` the value at a
   phase.
+- **Port line impedance** from a 2D static solution of the line cross-section in the stack (microstrip, embedded
+  line, stripline, line over an inner plane); within 0.1 % of the exact stripline and closed-form microstrip
+  values.
 - **Ports:** each port is a feed line driven by a delta gap. The line current is fitted to forward and backward
   waves with a common propagation constant, and the reference plane is moved back to the board edge. S-parameters
   are renormalised to 50 Ω.
@@ -165,10 +169,10 @@ Below about 5,000 unknowns the GPU gains little, because filling the matrix domi
 
 ## Limitations
 
-- No top ground plane or stripline cover yet; the top of the stack is open (air).
-- Port lines must reference the ground plane at z = 0 (no other metal under the feed lines). The line impedance
-  of a port on a stack is the quasi-TEM value Z_air(w, z) · k0 / β with β from the fitted propagation constant;
-  for a single layer it is the closed-form microstrip formula.
+- Ground planes are solid and unbroken. A port line can run over any of them, but not over a finite, meshed
+  copper area that ends at the board edge. A via cannot pass through a solid plane; vias of one model must sit
+  in the same compartment between two planes.
+- With a top ground plane nothing radiates, so there is no far field.
 - Vias carry a uniform vertical current. Its coupling to horizontal currents and the effect of the dielectric on
   it are neglected, which is good for vias that are short compared with the wavelength.
 - The far field includes the horizontal copper currents only. The vertical via currents are left out, which is

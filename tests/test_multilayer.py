@@ -74,3 +74,35 @@ def test_via_between_layers_conserves_power():
     assert abs(p - 1) < 0.01
     gl = (zc[0] - zc[1]) / (zc[0] + zc[1])          # step in line impedance: the via itself is nearly transparent
     assert abs(abs(S[0, 0]) - abs(gl)) < 0.02
+
+
+def test_line_params_closed_forms():
+    from scipy.special import ellipk
+    from hertzon_mom import zc_hj
+    from hertzon_mom.stack import line_params
+    za, ee, zc = line_params(Stack.single(H, ER, 0.0), 1, W)          # microstrip: Hammerstad-Jensen (~0.1 %)
+    assert abs(zc / zc_hj(W, H, ER)[0] - 1) < 2e-3 and abs(ee / zc_hj(W, H, ER)[1] - 1) < 2e-3
+    b, w = 1.0e-3, 0.5e-3                                                # symmetric stripline: exact (Cohn)
+    za, ee, zc = line_params(Stack([{'h': b / 2, 'er': ER}] * 2, planes=[2]), 1, w)
+    k = 1 / np.cosh(np.pi * w / (2 * b)); ref = 30 * np.pi / np.sqrt(ER) * ellipk(k ** 2) / ellipk(1 - k ** 2)
+    assert abs(zc / ref - 1) < 1e-3 and abs(ee / ER - 1) < 1e-9
+
+
+def test_inner_plane_shields_lower_layers():
+    # microstrip over a solid inner ground plane: the layer below the plane must not matter
+    poly = box(0, -W / 2, L, W / 2).union(box(L / 2 - W / 2, W / 2, L / 2 + W / 2, W / 2 + 6e-3))
+    ports = [{'name': '1', 'ref': [0, 0], 'axis': 'X', 'width': W}, {'name': '2', 'ref': [L, 0], 'axis': 'X', 'width': W}]
+    m1 = Model({'h': H, 'polys': [mapping(poly)], 'ports': [dict(p) for p in ports]}, ER, 0.0037, fmin=2e9, fmax=10e9)
+    g2 = {'stack': [{'h': 0.3e-3, 'er': 4.4, 'tand': 0.02}, {'h': H, 'er': ER, 'tand': 0.0037}], 'planes': [1],
+          'layers': [{'name': 't', 'interface': 2, 'polys': [mapping(poly)]}], 'ports': [dict(p, layer='t') for p in ports]}
+    m2 = Model(g2, fmin=2e9, fmax=10e9)
+    assert m1.mesh.Ne == m2.mesh.Ne
+    assert abs(m1.solve(6e9)[0] - m2.solve(6e9)[0]).max() < 1e-4
+
+
+def test_stripline_line():
+    b = 1.016e-3                                                         # strip centred between two ground planes
+    m = Model(_line([{'h': b / 2, 'er': ER}] * 2, 1) | {'planes': [2]}, fmin=1e9, fmax=10e9)
+    f = 4e9; S, gam, _, _ = m.solve(f)
+    ee = (gam[0].imag / (2 * np.pi * f / 299792458.0)) ** 2
+    assert abs(ee / ER - 1) < 0.01 and abs(S[0, 0]) < 0.01 and abs(abs(S[1, 0]) - 1) < 2e-3

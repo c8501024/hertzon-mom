@@ -20,3 +20,14 @@ def geometry(case):
         top = [line.union(pad)]; inner = [pad.union(box(L / 2 - WR / 2, -LS, L / 2 + WR / 2, 0))]
         vias = [(L / 2, 0)]
     return top, inner, vias
+
+# C: stripline (2 x 0.508 mm, top ground plane), open stub and a via-shorted stub to the bottom ground
+WS, LO, LSH, XO, XS = 0.55e-3, 8e-3, 10e-3, 0.5, 0.25     # strip width, open stub, shorted stub, positions (x / L)
+
+
+def geometry_c():
+    line = box(0, -WS / 2, L, WS / 2)
+    so = box(XO * L - WS / 2, WS / 2, XO * L + WS / 2, WS / 2 + LO)
+    pad = Point(XS * L, -WS / 2 - LSH).buffer(RP, 16)
+    ss = box(XS * L - WS / 2, -WS / 2 - LSH, XS * L + WS / 2, 0).union(pad)
+    return [line.union(so).union(ss)], [(XS * L, -WS / 2 - LSH)]
