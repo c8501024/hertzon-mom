@@ -24,6 +24,10 @@ filters, couplers and feed networks with full electromagnetic coupling in second
 - **Far field:** radiation pattern, directivity, gain, realized gain and radiation efficiency over the infinite
   ground plane (`hertzon_mom.farfield.antenna_parameters`). The accepted power is taken from the port waves, so
   the gain includes conductor, dielectric and surface-wave loss.
+- **Surface currents** for display (`hertzon_mom.currents`): current density per triangle for 1 W incident at
+  one port with the other ports matched, the current through each via, a colour plot with arrows, and VTK
+  export. Field names follow Hertzon: `ComplexMag_J` is the phase-independent magnitude, `Mag_J` the value at a
+  phase.
 - **Ports:** each port is a feed line driven by a delta gap. The line current is fitted to forward and backward
   waves with a common propagation constant, and the reference plane is moved back to the board edge. S-parameters
   are renormalised to 50 Ω.
@@ -71,7 +75,8 @@ transmission-line model and then sweeps the inset depth. Each of the six designs
 1,800 unknowns and takes 2–3 s, so the whole study runs in about 25 s on four CPU cores. The best inset (9 mm)
 reaches −20 dB at 2.450 GHz, with a −10 dB band from 2.425 to 2.470 GHz. At resonance the directivity is
 6.4 dBi and the gain 2.3 dBi. The radiation efficiency is 40 %, mostly because of the FR4 loss: without loss
-it is 97 %, and the remaining 3 % goes into surface waves.
+it is 97 %, and the remaining 3 % goes into surface waves. The last panel shows the surface current at
+resonance, and the script also writes it as a VTK file for ParaView or PyVista.
 
 ![Inset-fed patch antenna, inset sweep](docs/img/patch_antenna.png)
 
@@ -158,6 +163,7 @@ hertzon_mom/
   mesh.py       gmsh triangulation, feed lines, delta gaps, slot refinement, RWG bookkeeping
   solver.py     Model, port wave fit, reduced-basis sweep, GPU/CPU LU
   farfield.py   radiation pattern, gain, directivity and efficiency
+  currents.py   surface current density, via currents, plot and VTK export
   io.py         geometry loader, Touchstone writer, one-call sweep
   cli.py        command line
 examples/       geometries, FEM reference data, run_examples.py, patch_antenna.py

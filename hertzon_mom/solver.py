@@ -145,6 +145,18 @@ class Model:
         t = time.time(); S, gam = self.waves(X); tm['post'] = time.time() - t
         return S, gam, tm, X
 
+    def port_drive(self, X, k):
+        """RWG coefficients with a unit incident current wave at port k and every other port matched (no incident wave).
+
+        X is the delta-gap solution (Ne, P) of the last ``waves`` call. Returns (x, b, zc): x (Ne,), the outgoing
+        current waves b (P,) at the reference planes and the line impedances zc (P,), so the incident power is
+        zc[k] / 2 and the accepted power is (zc[k] - sum(zc * |b|^2)) / 2.
+        """
+        A, B = self._last_AB
+        c = np.linalg.solve(A, np.eye(len(self.ports))[:, k])
+        zc = np.array([zc_hj(p['width'], self.h, self.er)[0] for p in self.ports])
+        return X @ c, B @ c, zc
+
     def line_current(self, X, k, s):
         """Current flowing inward (toward the circuit) through the cut at distance s from the reference plane."""
         p = self.ports[k]; m = self.mesh; w = p['width']

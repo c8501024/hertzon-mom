@@ -66,11 +66,11 @@ def antenna_parameters(model, f, port=0, ntheta=46, nphi=73):
     """
     from .solver import zc_hj, renorm
     S, gam, _, X = model.solve(f)
-    A, B = model._last_AB
-    zc = zc_hj(model.ports[port]['width'], model.h, model.er)[0]
-    p_acc = 0.5 * zc * (abs(A[port, port]) ** 2 - abs(B[port, port]) ** 2)
+    x, b, zcs = model.port_drive(X, port)          # other ports matched
+    zc = zcs[port]
+    p_acc = 0.5 * (zc - np.sum(zcs * abs(b) ** 2))
     th = np.linspace(0, np.pi / 2, ntheta); ph = np.linspace(0, 2 * np.pi, nphi)
-    Et, Ep = far_field(model, f, X[:, port], th, ph)
+    Et, Ep = far_field(model, f, x, th, ph)
     U = (abs(Et) ** 2 + abs(Ep) ** 2) / (2 * ETA0)
     wt = np.trapezoid(np.trapezoid(U * np.sin(th)[:, None], ph, axis=1), th)
     p_rad = wt

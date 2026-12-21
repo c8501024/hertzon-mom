@@ -3,7 +3,7 @@
 The patch size comes from the usual transmission-line model; the inset depth that matches the 50-ohm feed is
 found by simulation, which is where a fast planar solver pays off: every design point is a full-wave sweep.
 
-python examples/patch_antenna.py            # inset sweep + best design, writes results/patch_antenna*.s1p/.png
+python examples/patch_antenna.py            # inset sweep + best design, writes results/patch_antenna*.s1p/.png/_current.vtk
 """
 import os, sys, time
 import numpy as np
@@ -11,6 +11,7 @@ here = os.path.dirname(os.path.abspath(__file__)); sys.path.insert(0, os.path.jo
 from shapely.geometry import box, mapping
 from hertzon_mom import sweep, write_touchstone, zc_hj, Model
 from hertzon_mom.farfield import antenna_parameters
+from hertzon_mom.currents import surface_currents, plot_currents, write_vtk
 
 C0 = 299792458.0
 F0, ER, TAND, H = 2.45e9, 4.4, 0.02, 1.6e-3
@@ -69,13 +70,15 @@ def main():
     ant = antenna_parameters(info['model'], f_res)
     print(f'at {f_res/1e9:.3f} GHz: directivity {ant["max_directivity_dBi"]:.1f} dBi, gain {ant["max_gain_dBi"]:.1f} dBi, '
           f'realized gain {ant["max_realized_gain_dBi"]:.1f} dBi, radiation efficiency {100*ant["radiation_efficiency"]:.0f} %')
+    cur = surface_currents(info['model'], f_res)
+    write_vtk(os.path.join(out, 'patch_antenna_current.vtk'), cur)
     try:
         import matplotlib; matplotlib.use('Agg'); import matplotlib.pyplot as plt
         from matplotlib.patches import Polygon as Poly
     except ImportError:
         return
-    fig = plt.figure(figsize=(13, 4)); a0 = fig.add_subplot(1, 3, 1); a1 = fig.add_subplot(1, 3, 2)
-    a2 = fig.add_subplot(1, 3, 3, projection='polar')
+    fig = plt.figure(figsize=(18, 4.2)); a0 = fig.add_subplot(1, 4, 1); a1 = fig.add_subplot(1, 4, 2)
+    a2 = fig.add_subplot(1, 4, 3, projection='polar'); a3 = fig.add_subplot(1, 4, 4)
     g = geometry(best); xy = np.array(g['polys'][0]['coordinates'][0]) * 1e3
     a0.add_patch(Poly(xy, closed=True, fc='#c98a3c', ec='k')); a0.set_aspect('equal'); a0.autoscale()
     a0.annotate('port', (0, 0), (8, -4), fontsize=8, arrowprops={'arrowstyle': '->'})
@@ -92,6 +95,8 @@ def main():
     a2.set_theta_zero_location('N'); a2.set_thetamin(-90); a2.set_thetamax(90); a2.set_rlim(-20, 8)
     a2.set_title(f'gain (dBi) at {f_res/1e9:.2f} GHz, efficiency {100*ant["radiation_efficiency"]:.0f} %', fontsize=9)
     a2.legend(fontsize=8, loc='lower left')
+    plot_currents(cur, a3, range_db=30)
+    a3.set_title(f'surface current at {f_res/1e9:.2f} GHz, 1 W incident', fontsize=9)
     fig.tight_layout(); fig.savefig(os.path.join(out, 'patch_antenna.png'), dpi=110)
 
 
