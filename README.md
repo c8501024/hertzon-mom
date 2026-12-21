@@ -25,7 +25,9 @@ filters, couplers and feed networks with full electromagnetic coupling in second
 - **Vias to ground:** each via is a polygonal hole in the copper. Every wall facet carries a half-RWG function on
   the copper that continues as a uniform vertical current down to the ground plane. The wall inductance comes
   from the partial inductance of these strips and their ground images, in closed form along z. It agrees with
-  the exact tube formula within 1 % for 32 sides and within 2.5 % for the default 8.
+  the exact tube formula within 1 % for 32 sides and within 2.5 % for the default 8. Between two ground planes
+  (stripline) a via also radiates into the parallel-plate mode; this resistive part is added in closed form
+  (ω μ0 h_m h_n J0(k ρ) / 4b between the wall strips, with the field weighted by 1/ε_r in layered fillings).
 - **Losses:** conductor loss through the surface impedance, dielectric loss through the loss tangent.
 - **Far field:** radiation pattern, directivity, gain, realized gain and radiation efficiency over the infinite
   ground plane (`hertzon_mom.farfield.antenna_parameters`). The accepted power is taken from the port waves, so
@@ -150,6 +152,14 @@ Missing ground loss explains about 0.2 dB less insertion loss on the edge-couple
 A four times finer MoM mesh gives the same notches, so the MoM has converged. The FEM model has a finite board
 (30 mm wide) and lumped ports, which explains part of the remaining offset.
 
+**Stripline.** The same stack with a top ground plane: a 0.55 mm strip on the inner layer with an 8 mm open stub
+and a 10 mm stub shorted to the bottom ground through a via. The FEM uses wave ports in short shielded feeds
+(a lumped port in a stripline drives the parallel-plate mode and loses most of the power to the absorbing
+sides). The open-stub notch is at 4.825 GHz in the MoM (6,161 unknowns, 40 s) and at 4.877 GHz in the FEM
+(146,000 tetrahedra, 627 s), −1.1 %. Both lose 13–19 % of the power in 4.5–5.1 GHz, almost all of it to
+parallel-plate radiation from the via (MoM 0.81–0.86 against FEM 0.83–0.89 for |S11|² + |S21|²); without the
+via radiation term the MoM kept 0.96.
+
 ![Two metal layers against FEM](docs/img/multilayer_vs_fem.png)
 
 Against a direct solve at every frequency, the reduced-basis sweep agrees to better than 1e-3 in S
@@ -173,8 +183,10 @@ Below about 5,000 unknowns the GPU gains little, because filling the matrix domi
   copper area that ends at the board edge. A via cannot pass through a solid plane; vias of one model must sit
   in the same compartment between two planes.
 - With a top ground plane nothing radiates, so there is no far field.
-- Vias carry a uniform vertical current. Its coupling to horizontal currents and the effect of the dielectric on
-  it are neglected, which is good for vias that are short compared with the wavelength.
+- Vias carry a uniform vertical current. Its reactive coupling to horizontal currents and the effect of the
+  dielectric on its inductance are neglected, which is good for vias that are short compared with the
+  wavelength. Radiation of vias into the parallel-plate mode is included between two ground planes, but not
+  the surface-wave radiation of vias on a board without a top plane.
 - The far field includes the horizontal copper currents only. The vertical via currents are left out, which is
   a small error for thin substrates.
 - The substrate and the ground plane are laterally infinite. Antennas at the board edge and finite ground planes

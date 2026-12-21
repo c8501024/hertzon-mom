@@ -62,6 +62,26 @@ def via_wall_inductance(mesh, zr, ngauss=4, planes=None, nimg=20):
     return MU0 / (4 * np.pi) * np.einsum('mk,nl,mnkl->mn', wts, wts, K)
 
 
+def via_ppw_geometry(mesh, zr, stack, planes):
+    """Between two ground planes a vertical current radiates into the parallel-plate (TM0) mode, which the static
+    image series of via_wall_inductance leaves out. Its resistive part between via-wall strips m, n is
+    omega mu0 he_m he_n / (4 b) J0(k rho_mn) per unit strip current, with he the strip height weighted by
+    E_z ~ 1/eps_r (he = h in a homogeneous filling) and k = k0 sqrt(b / int dz/eps_r). Returns (c, rho, kfac):
+    c_mn = mu0 he_m he_n l_m l_n / (4 b) (l: strip widths), so R_mn = omega c_mn J0(k0 kfac rho_mn)."""
+    zl, zu = planes
+    ve = mesh.via_edges; a = mesh.nodes[mesh.edge_nodes[ve, 0]]; b = mesh.nodes[mesh.edge_nodes[ve, 1]]
+    ell = np.linalg.norm(b - a, axis=1); cen = (a + b) / 2
+
+    def inv_eps(z0, z1):
+        lo = np.clip(stack.z[:-1], z0, z1); hi = np.clip(stack.z[1:], z0, z1)
+        return np.sum((hi - lo) / stack.er)
+    bh = zu - zl; B = inv_eps(zl, zu)
+    he = np.array([bh * inv_eps(z0, z1) / B for z0, z1 in zr])
+    rho = np.linalg.norm(cen[:, None, :] - cen[None, :, :], axis=-1)
+    c = MU0 * np.outer(he * ell, he * ell) / (4 * bh)
+    return c, rho, np.sqrt(bh / B)
+
+
 class Model:
     """MoM model of planar metal on a grounded dielectric stack.
 
@@ -165,8 +185,9 @@ class Model:
             zt = st.z[self.layer_if[[vias[k][1] for k in m.via_of_edge]]]
             zb = np.array([st.z[self.layer_if[vias[k][2]]] if vias[k][2] >= 0 else zl for k in m.via_of_edge])
             self.Lv = via_wall_inductance(m, np.c_[zb, zt], planes=(zl, zu))
+            self.Rv = via_ppw_geometry(m, np.c_[zb, zt], st, (zl, zu)) if zu is not None else None
         else:
-            self.Lv = None
+            self.Lv = None; self.Rv = None
         t = time.time()
         # layer pairs (symmetric Green's functions): pid[la, lb]
         nl = len(layers); self.pairs = []; self.pid = np.zeros((nl, nl), np.int64)
@@ -275,6 +296,10 @@ class Model:
         if self.Lv is not None:
             ve = m.via_edges
             Z[np.ix_(ve, ve)] += 2j * np.pi * f * self.Lv
+            if self.Rv is not None:
+                from scipy.special import j0
+                c, rho, kf = self.Rv; w = 2 * np.pi * f
+                Z[np.ix_(ve, ve)] += w * c * j0(w / C0 * kf * rho)
         return Z
 
     def excitation(self):

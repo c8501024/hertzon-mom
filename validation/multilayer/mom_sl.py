@@ -12,7 +12,7 @@ g = {'stack': [{'h': H1, 'er': ER, 'tand': TD}, {'h': H2, 'er': ER, 'tand': TD}]
      'ports': [{'name': '1', 'ref': [0, 0], 'axis': 'X', 'width': WS, 'layer': 's'},
                {'name': '2', 'ref': [L, 0], 'axis': 'X', 'width': WS, 'layer': 's'}],
      'vias': [{'x': x, 'y': y, 'r': RV, 'n': NV, 'from': 's', 'to': 'ground'} for x, y in vias]}
-kw = {'edge_cell': WS / 6, 'max_cell': 0.8e-3} if lvl == 'fine' else {}
+kw = {'edge_cell': WS / 4.5, 'max_cell': 1.2e-3} if lvl == 'fine' else {}
 t = time.time(); m = Model(g, fmin=2e9, fmax=9e9, **kw)
 f, S, snaps, tm, err = rb_sweep(m, 2e9, 9e9, ngrid=281)
 s21 = 20 * np.log10(abs(S[:, 1, 0]))
