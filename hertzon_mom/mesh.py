@@ -6,7 +6,15 @@ from shapely.ops import unary_union
 
 
 def port_frame(port, metal):
-    """Outward unit vector d and transverse unit t of a port at the edge of the metal."""
+    """Outward unit vector d and transverse unit t of a port at the edge of the metal.
+
+    An explicit outward direction port['dir'] ([dx, dy], along x or y) wins; otherwise the side of the metal's
+    bounding box nearest to the port's reference point gives it."""
+    if port.get('dir') is not None:
+        d = np.asarray(port['dir'], float); d = d / np.linalg.norm(d)
+        if min(abs(d[0]), abs(d[1])) > 1e-9:
+            raise ValueError(f"port {port.get('name', '')}: the direction must be along x or y")
+        return d, np.array([-d[1], d[0]])
     x, y = port['ref']; bx0, by0, bx1, by1 = metal.bounds
     if port['axis'] == 'X':
         d = np.array([-1.0, 0.0]) if abs(x - bx0) < abs(x - bx1) else np.array([1.0, 0.0])
@@ -37,8 +45,17 @@ def build(polys, ports, feed_len, gap_from_end, edge_cell, max_cell, growth_dist
     else:
         geoms = list(allm.geoms) if allm.geom_type == 'MultiPolygon' else [allm]
 
-    gmsh.initialize(); gmsh.option.setNumber('General.Terminal', 0)
-    gmsh.model.add('m'); occ = gmsh.model.occ
+    # inside a program that already uses gmsh (Hertzon's solver process) the mesh gets its own model, and the
+    # caller's model and gmsh itself stay as they were
+    own = not gmsh.isInitialized()
+    if own:
+        gmsh.initialize(); gmsh.option.setNumber('General.Terminal', 0)
+        caller = None
+    else:
+        caller = gmsh.model.getCurrent()
+        saved = {k: gmsh.option.getNumber(k) for k in ('Mesh.MeshSizeExtendFromBoundary', 'Mesh.MeshSizeFromPoints',
+                                                     'Mesh.MeshSizeFromCurvature', 'Mesh.Algorithm')}
+    gmsh.model.add('hertzon_mom'); occ = gmsh.model.occ
     surfs = []
     for g in geoms:
         loops = []
@@ -136,7 +153,14 @@ def build(polys, ports, feed_len, gap_from_end, edge_cell, max_cell, growth_dist
         for typ, conn in zip(et, en):
             if typ == 2: tris.append(np.vectorize(idx.get)(conn.reshape(-1, 3)))
     tris = np.vstack(tris)
-    gmsh.finalize()
+    if own:
+        gmsh.finalize()
+    else:
+        gmsh.model.remove()
+        if caller:
+            gmsh.model.setCurrent(caller)
+        for k, v in saved.items():
+            gmsh.option.setNumber(k, v)
     # drop unused nodes
     used = np.unique(tris); remap = -np.ones(len(nodes), int); remap[used] = np.arange(len(used))
     msh = Mesh(nodes[used], remap[tris], gaps, allm)

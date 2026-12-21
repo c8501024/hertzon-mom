@@ -388,10 +388,12 @@ class Model:
 
 
 def renorm(S, zc, z0=50.0):
+    """S referred to the impedances zc (one per port) -> S referred to z0 (scalar or one per port, real)."""
     n = S.shape[0]; I = np.eye(n)
     zc = np.broadcast_to(np.asarray(zc, complex), (n,))
+    z0 = np.diag(np.broadcast_to(np.asarray(z0, complex), (n,)))
     Z = zc[:, None] * ((I + S) @ np.linalg.inv(I - S))
-    return (Z - z0 * I) @ np.linalg.inv(Z + z0 * I)
+    return (Z - z0) @ np.linalg.inv(Z + z0)
 
 
 def aaa(z, F, tol=1e-10, mmax=None):
@@ -486,12 +488,17 @@ def _lag(x, nodes):
     return c
 
 
-def rb_sweep(model, fmin, fmax, nnodes=None, tol=1e-4, ngrid=201, kmax=40, log=None, reuse_lu=None, gpu=None):
+def rb_sweep(model, fmin, fmax, nnodes=None, tol=1e-4, ngrid=201, kmax=40, log=None, reuse_lu=None, gpu=None,
+             freqs=None, z0=50.0):
     """Reduced-basis frequency sweep.
 
     w*Z(w) is interpolated in frequency from nnodes Chebyshev fills (it is nearly polynomial in w).
     Galerkin projection on the span of full solutions; greedy choice of the next full solve by the
-    residual of the reduced solution on the whole grid. Returns grid, S (renormalised to 50 ohm), snapshot freqs, timings.
+    residual of the reduced solution on the whole grid. Returns grid, S, snapshot freqs, timings, residuals.
+
+    freqs: the frequencies to return (inside fmin..fmax), instead of ngrid evenly spaced ones. z0: the reference
+    impedance S is renormalised to (scalar or one per port); None keeps every port referred to its own line
+    impedance. The line impedances are in timings['zc'] (one row per frequency).
     """
     nnodes = nnodes or (4 if fmax / fmin < 1.6 else 5)
     # LU reuse (GMRES with an earlier LU as preconditioner) only pays off for large N: measured at N~3000 it needs
@@ -506,7 +513,11 @@ def rb_sweep(model, fmin, fmax, nnodes=None, tol=1e-4, ngrid=201, kmax=40, log=N
     Wn = [model.assemble(f) * (2 * np.pi * f) for f in fn]
     tm['fill'] += time.time() - t
     V = model.excitation(); N, P = V.shape
-    grid = np.linspace(fmin, fmax, ngrid)
+    grid = np.linspace(fmin, fmax, ngrid) if freqs is None else np.asarray(freqs, float).ravel()
+    if freqs is not None:
+        if grid.min() < fmin * (1 - 1e-9) or grid.max() > fmax * (1 + 1e-9):
+            raise ValueError('rb_sweep: freqs must lie inside fmin..fmax')
+        ngrid = len(grid)
     C = np.array([_lag((2 * f - fmin - fmax) / (fmax - fmin), xn) for f in grid])  # (ngrid, nnodes)
     om = 2 * np.pi * grid
     Q = np.zeros((N, 0), complex); B = [np.zeros((N, 0), complex) for _ in range(nnodes)]
@@ -583,10 +594,12 @@ def rb_sweep(model, fmin, fmax, nnodes=None, tol=1e-4, ngrid=201, kmax=40, log=N
     MQ = [(x, Mk @ Q) for x, Mk in model.samp]                 # port samples of the basis (41, m)
     dat = lambda i: [(x, MQk @ Y[i]) for x, MQk in MQ]
     # per-frequency joint gamma fit (as in the direct solver), warm-started from the neighbouring frequency
-    S = np.zeros((ngrid, P, P), complex); gs = None
+    S = np.zeros((ngrid, P, P), complex); gs = None; ZC = np.zeros((ngrid, P), complex)
     for i in range(ngrid):
         Si, gi = model.waves(None, data=dat(i), gam_start=gs)
-        S[i] = renorm(Si, model.port_zc(grid[i], gi)); gs = model._last_gam_w
+        ZC[i] = model.port_zc(grid[i], gi)
+        S[i] = Si if z0 is None else renorm(Si, ZC[i], z0); gs = model._last_gam_w
+    tm['zc'] = ZC
     tm['waves'] += time.time() - t
     tm['gpu'] = bool(gpu); tm['N'] = int(N)
     return grid, S, np.array(snaps), tm, err

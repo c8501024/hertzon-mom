@@ -13,3 +13,27 @@ def test_reduced_basis_matches_direct_solve():
     for i in [20, 50, 80]:
         Sd = renorm(m.solve(f[i])[0], zc)
         assert np.abs(S[i] - Sd).max() < 2e-3
+
+
+def test_sweep_on_given_frequencies_and_reference():
+    """freqs= returns exactly those frequencies; z0=None keeps the line impedance as reference (timings['zc'])."""
+    m = Model(load_geometry(GEO), 3.66, 0.0037, sigma=5.8e7, fmin=2.0e9, fmax=2.9e9)
+    fr = np.array([2.0e9, 2.31e9, 2.452e9, 2.9e9])
+    f, S, snaps, tm, err = rb_sweep(m, 2.0e9, 2.9e9, tol=1e-4, freqs=fr, z0=None, gpu=False)
+    assert np.array_equal(f, fr) and S.shape == (4, 2, 2) and tm['zc'].shape == (4, 2)
+    for i in range(4):
+        Sd, gam = m.solve(f[i])[:2]
+        assert np.abs(S[i] - Sd).max() < 2e-3
+        assert np.abs(renorm(S[i], tm['zc'][i]) - renorm(Sd, m.port_zc(f[i], gam))).max() < 2e-3
+
+
+def test_explicit_port_direction():
+    """An outward direction given with the port ('dir') gives the same model as the one taken from the outline."""
+    g = load_geometry(GEO)
+    m1 = Model(g, 3.66, 0.0037, fmin=2.0e9, fmax=2.9e9)
+    g2 = load_geometry(GEO)
+    for p, q in zip(g2['ports'], m1.ports):
+        p['dir'] = list(q['d'])
+    m2 = Model(g2, 3.66, 0.0037, fmin=2.0e9, fmax=2.9e9)
+    assert m1.mesh.Ne == m2.mesh.Ne
+    assert np.abs(m1.solve(2.4e9)[0] - m2.solve(2.4e9)[0]).max() < 1e-9

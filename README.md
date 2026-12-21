@@ -5,8 +5,9 @@ It is meant to fill the gap in [Hertzon](https://github.com/c8501024/hertzon) be
 (analytic models, milliseconds) and 3D FEM (whole structures, minutes). It computes planar layouts such as
 filters, couplers and feed networks with full electromagnetic coupling in seconds.
 
-> **Status: research prototype (0.1).** It covers one metal layer on a grounded slab and lumped edge ports, and it
-> is validated against Hertzon's 3D FEM on three benchmark layouts. It is not yet wired into the Hertzon GUI.
+> **Status: 0.1, experimental.** Several metal layers, ground planes (stripline), vias, lumped edge ports,
+> far field and surface currents, validated against Hertzon's 3D FEM. Hertzon uses it for its experimental
+> solution type "Planar MoM": a 3D design of a layered board is solved with this package.
 
 ![Hairpin filter, MoM against 3D FEM](docs/img/hairpin_accurate.png)
 
@@ -72,6 +73,15 @@ write_touchstone("hairpin.s2p", f, S)
 print(info["unknowns"], "unknowns,", info["full_solves"], "full solves")
 ```
 
+For your own frequencies and references, use the model and the reduced-basis sweep directly:
+
+```python
+from hertzon_mom import Model, rb_sweep, load_geometry
+m = Model(load_geometry("examples/geometry/hairpin.json"), 3.66, 0.0037, sigma=5.8e7, fmin=2e9, fmax=2.9e9)
+f, S, snaps, timings, err = rb_sweep(m, 2e9, 2.9e9, freqs=[2.0e9, 2.45e9, 2.9e9], z0=None)
+# z0=None: every port referred to its own line impedance, timings["zc"]; z0=50 (default) renormalises
+```
+
 Command line:
 
 ```bash
@@ -118,7 +128,8 @@ Single layer:
 ```
 
 All lengths are in metres, and the polygons are GeoJSON. A port sits on the board edge at `ref`. `axis` is the
-direction of the line, and `width` is the line width. The solver adds a feed line outside the board, and the
+direction of the line, and `width` is the line width. An optional `"dir": [dx, dy]` (along x or y) gives the
+outward direction of the port explicitly, for a port that is not on the outer edge of the layout. The solver adds a feed line outside the board, and the
 reference plane stays at `ref`. `tools/extract_hertzon.py` converts a planar Hertzon design (`.hzn`) into this
 format.
 
