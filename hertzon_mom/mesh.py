@@ -8,12 +8,10 @@ from shapely.ops import unary_union
 def port_frame(port, metal):
     """Outward unit vector d and transverse unit t of a port at the edge of the metal.
 
-    An explicit outward direction port['dir'] ([dx, dy], along x or y) wins; otherwise the side of the metal's
-    bounding box nearest to the port's reference point gives it."""
+    An explicit outward direction port['dir'] ([dx, dy], any direction in the plane) wins; otherwise the side of
+    the metal's bounding box nearest to the port's reference point gives it."""
     if port.get('dir') is not None:
-        d = np.asarray(port['dir'], float); d = d / np.linalg.norm(d)
-        if min(abs(d[0]), abs(d[1])) > 1e-9:
-            raise ValueError(f"port {port.get('name', '')}: the direction must be along x or y")
+        d = np.asarray(port['dir'], float)[:2]; d = d / np.linalg.norm(d)
         return d, np.array([-d[1], d[0]])
     x, y = port['ref']; bx0, by0, bx1, by1 = metal.bounds
     if port['axis'] == 'X':
@@ -60,8 +58,8 @@ def build(polys, ports, feed_len, gap_from_end, edge_cell, max_cell, growth_dist
     for p in ports:
         d, t = port_frame(p, metal)
         r = np.array(p['ref']); w = p['width']
-        a = r - t * w / 2; b = r + t * w / 2 + d * feed_len
-        feeds.append(box(min(a[0], b[0]), min(a[1], b[1]), max(a[0], b[0]), max(a[1], b[1])))
+        # the feed line outside the port: a rectangle along d (any direction)
+        feeds.append(Polygon([r - t * w / 2, r + t * w / 2, r + t * w / 2 + d * feed_len, r - t * w / 2 + d * feed_len]))
         g = r + d * (feed_len - gap_from_end)
         gaps.append((g - t * w / 2, g + t * w / 2))
         p['d'], p['t'] = d, t
@@ -119,8 +117,7 @@ def build(polys, ports, feed_len, gap_from_end, edge_cell, max_cell, growth_dist
         for tag in fsurf:
             cs = gmsh.model.getBoundary([(2, tag)], oriented=False)
             for _, c in cs:
-                c = abs(c); b = gmsh.model.getBoundingBox(1, c)
-                L = max(b[3] - b[0], b[4] - b[1])
+                c = abs(c); L = occ.getMass(1, c)
                 # transverse edges (length = feed width) get na cells, longitudinal ones ~fc
                 wmin = min(p['width'] for p in ports)
                 n = na if abs(L - wmin) < 1e-9 or L < 1.5 * wmin else max(2, int(np.ceil(L / fc)))

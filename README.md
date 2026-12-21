@@ -128,7 +128,7 @@ Single layer:
 ```
 
 All lengths are in metres, and the polygons are GeoJSON. A port sits on the board edge at `ref`. `axis` is the
-direction of the line, and `width` is the line width. An optional `"dir": [dx, dy]` (along x or y) gives the
+direction of the line, and `width` is the line width. An optional `"dir": [dx, dy]` (any direction in the plane) gives the
 outward direction of the port explicitly, for a port that is not on the outer edge of the layout. The solver adds a feed line outside the board, and the
 reference plane stays at `ref`. `tools/extract_hertzon.py` converts a planar Hertzon design (`.hzn`) into this
 format.

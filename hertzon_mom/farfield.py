@@ -40,25 +40,48 @@ def far_field(model, f, X, theta, phi):
     if model.legacy:
         pts, w, J = _current_samples(model, X)
         return far_field_from_currents(pts, w, J, f, model.er, model.tand, model.h, theta, phi)
-    st = model.stack; k0 = 2 * np.pi * f / C0; w_ = 2 * np.pi * f
-    if st.covered:
-        raise ValueError('the stack has a top ground plane: nothing radiates')
     T, Fp = np.meshgrid(theta, phi, indexing='ij')
-    st_, ct = np.sin(T).ravel(), np.cos(T).ravel(); cp, sp = np.cos(Fp).ravel(), np.sin(Fp).ravel()
-    kx, ky = k0 * st_ * cp, k0 * st_ * sp
-    Eth = np.zeros(kx.shape, complex); Eph = np.zeros(kx.shape, complex)
+    Eth, Eph = far_field_from_samples(model.stack, far_field_samples(model, X), f, T.ravel(), Fp.ravel())
+    return Eth.reshape(T.shape), Eph.reshape(T.shape)
+
+
+def far_field_samples(model, X):
+    """The radiating currents of the RWG solution X (Ne,) on the board, per metal layer: a list of dicts with
+    quadrature points 'pts' (M,2), weights 'w' (M,), current density 'J' (M,2) and the stack 'interface' of the
+    layer. Together with the stack (``Stack(geometry['stack'], planes)``) this is all the far field needs, so a
+    program can store it and evaluate any pattern later (far_field_from_samples) without the model."""
+    out = []
     for li, s_if in enumerate(model.layer_if):
         pts, w, J = _current_samples(model, X, li)
-        if not len(w):
-            continue
-        ph = np.exp(1j * (np.outer(kx, pts[:, 0]) + np.outer(ky, pts[:, 1])))
-        Jx = ph @ (w * J[:, 0]); Jy = ph @ (w * J[:, 1])
+        if len(w):
+            out.append({'pts': pts, 'w': w, 'J': J, 'interface': int(s_if)})
+    return out
+
+
+def far_field_from_samples(stack, samples, f, theta, phi):
+    """E_theta, E_phi times r*e^{j k0 r} in the directions theta, phi (rad, arrays of one shape) of the current
+    samples (far_field_samples) on the layered stack. Directions below the ground plane (theta > pi/2) get 0."""
+    if stack.covered:
+        raise ValueError('the stack has a top ground plane: nothing radiates')
+    theta = np.asarray(theta, float); phi = np.asarray(phi, float); shape = theta.shape
+    th, ph = theta.ravel(), phi.ravel()
+    up = th <= np.pi / 2 + 1e-12
+    k0 = 2 * np.pi * f / C0; w_ = 2 * np.pi * f
+    st_, ct = np.sin(th[up]), np.cos(th[up]); cp, sp = np.cos(ph[up]), np.sin(ph[up])
+    kx, ky = k0 * st_ * cp, k0 * st_ * sp
+    Eth = np.zeros(th.shape, complex); Eph = np.zeros(th.shape, complex)
+    et = np.zeros(kx.shape, complex); ep = np.zeros(kx.shape, complex)
+    for smp in samples:
+        pts, w, J = smp['pts'], smp['w'], smp['J']
+        ph_ = np.exp(1j * (np.outer(kx, pts[:, 0]) + np.outer(ky, pts[:, 1])))
+        Jx = ph_ @ (w * J[:, 0]); Jy = ph_ @ (w * J[:, 1])
         Ju = Jx * cp + Jy * sp; Jv = -Jx * sp + Jy * cp
         with np.errstate(divide='ignore', invalid='ignore'):
-            vh, ve = st.tl_voltages(k0 * st_ + 0j, k0, st.N, s_if)
+            vh, ve = stack.tl_voltages(k0 * st_ + 0j, k0, stack.N, smp['interface'])
         Ztm = np.nan_to_num(ve / (1j * w_ * EPS0)); Zte = np.nan_to_num(1j * w_ * MU0 * vh)
-        Eth += 1j * k0 / (2 * np.pi) * (-Ztm * Ju); Eph += 1j * k0 * ct / (2 * np.pi) * (-Zte * Jv)
-    return Eth.reshape(T.shape), Eph.reshape(T.shape)
+        et += 1j * k0 / (2 * np.pi) * (-Ztm * Ju); ep += 1j * k0 * ct / (2 * np.pi) * (-Zte * Jv)
+    Eth[up], Eph[up] = et, ep
+    return Eth.reshape(shape), Eph.reshape(shape)
 
 
 def far_field_from_currents(pts, w, J, f, eps_r, tand, h, theta, phi):
