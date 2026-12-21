@@ -19,6 +19,25 @@ def zc_hj(w, h, er):
     return z01 / np.sqrt(ee), ee
 
 
+def via_wall_inductance(mesh, h, ngauss=4):
+    """Partial inductance between the vertical via-wall strips (uniform current density 1 A/m down to ground).
+
+    Vector potential of vertical currents above a ground plane: the source plus its image (same direction).
+    The substrate does not change mu, and the vertical currents carry no charge, so this is their only term.
+    """
+    ve = mesh.via_edges; a = mesh.nodes[mesh.edge_nodes[ve, 0]]; b = mesh.nodes[mesh.edge_nodes[ve, 1]]
+    ell = np.linalg.norm(b - a, axis=1)
+    xg, wg = np.polynomial.legendre.leggauss(ngauss); t = (xg + 1) / 2; wg = wg / 2
+    pts = a[:, None, :] + t[None, :, None] * (b - a)[:, None, :]          # (nv, ng, 2)
+    wts = wg[None, :] * ell[:, None]
+    d = pts[:, None, :, None, :] - pts[None, :, None, :, :]                 # (nv, nv, ng, ng, 2)
+    rho = np.sqrt(np.sum(d ** 2, -1) + (ell[:, None, None, None] * ell[None, :, None, None]) / 16)
+    s1 = np.sqrt(rho ** 2 + h ** 2); s2 = np.sqrt(rho ** 2 + 4 * h ** 2)
+    K = 2 * (h * np.arcsinh(h / rho) - s1 + rho) \
+        + (s1 - rho) + 2 * h * (np.arcsinh(2 * h / rho) - np.arcsinh(h / rho)) - (s2 - s1)
+    return MU0 / (4 * np.pi) * np.einsum('mk,nl,mnkl->mn', wts, wts, K)
+
+
 class Model:
     def __init__(self, geo, eps_r, tand, sigma=None, feed_len=None, edge_cell=None, max_cell=None, fmax=None, fmin=None,
                  gap_width=None, gap_cell=None, gap_growth=None, mesh_level='fast'):
@@ -41,13 +60,15 @@ class Model:
         elif mesh_level not in ('fast', 'accurate'):
             raise ValueError("mesh_level must be 'fast' or 'accurate'")
         self.mesh_level = mesh_level
-        self.mesh = M.build(polys, self.ports, self.feed_len, 0.4 * wmin, self.edge_cell, self.max_cell, gap_width=gap_width, gap_cell=gap_cell, gap_growth=gap_growth)
+        self.mesh = M.build(polys, self.ports, self.feed_len, 0.4 * wmin, self.edge_cell, self.max_cell, gap_width=gap_width, gap_cell=gap_cell, gap_growth=gap_growth,
+                            vias=g.get('vias'))
         self.t_mesh = time.time() - t
         m = self.mesh
         self.P = m.nodes[m.tris].astype(float)
         b = m.outline.bounds; self.rmax = np.hypot(b[2] - b[0], b[3] - b[1])
         self.gap = [m.gap_edges(k) for k in range(len(self.ports))]
         self.G = F.gram(m) if sigma else None
+        self.Lv = via_wall_inductance(m, self.h) if len(m.via_edges) else None
         t = time.time()
         g0 = SlabGreens.__new__(SlabGreens); g0.h = self.h; g0.er = eps_r * (1 - 1j * tand)
         self._qs_consts(g0)
@@ -102,6 +123,9 @@ class Model:
         if self.sigma:
             w = 2 * np.pi * f; Zs = (1 + 1j) * np.sqrt(w * MU0 / (2 * self.sigma))
             Z += Zs * self.G
+        if self.Lv is not None:
+            ve = m.via_edges
+            Z[np.ix_(ve, ve)] += 2j * np.pi * f * self.Lv
         return Z
 
     def excitation(self):
@@ -114,22 +138,8 @@ class Model:
 
     def solve(self, f, near_fac=3.0, far_fac=8.0):
         m = self.mesh; tm = {}
-        t = time.time(); g = SlabGreens(f, self.er, self.tand, self.h, self.rmax); tm['greens'] = time.time() - t
-        r = g.tab_rho[1:]; lr0 = np.log(r[0]); dlr = np.log(r[-1] / r[0]) / (len(r) - 1)
-        t = time.time()
-        Z = F.fill_f(self.P, m.area, m.cent, m.diam, m.tedge, m.tsign.astype(float), m.elen, m.Ne,
-                     F.Q7, F.W7, F.Q3, F.W3, self.ptr, self.qidx, self.PAn, self.PQn, lr0, dlr, len(r),
-                     g.remA[1:].real.copy(), g.remA[1:].imag.copy(), g.remq[1:].real.copy(), g.remq[1:].imag.copy(),
-                     g.totA[1:].real.copy(), g.totA[1:].imag.copy(), g.totq[1:].real.copy(), g.totq[1:].imag.copy(),
-                     complex(g.remA[0]), complex(g.remq[0]), 2 * np.pi * f, far_fac)
-        tm['fill'] = time.time() - t
-        if self.sigma:
-            w = 2 * np.pi * f; Zs = (1 + 1j) * np.sqrt(w * MU0 / (2 * self.sigma))
-            Z = Z + Zs * self.G
-        V = np.zeros((m.Ne, len(self.ports)), complex)
-        for k, p in enumerate(self.ports):
-            e = self.gap[k]
-            V[e, k] = m.elen[e] * np.sign(m.enorm[e] @ (-p['d']))  # field pointing inward along the feed
+        t = time.time(); Z = self.assemble(f, far_fac); tm['fill'] = time.time() - t
+        V = self.excitation()
         t = time.time(); lu = sla.lu_factor(Z, check_finite=False, overwrite_a=True); X = sla.lu_solve(lu, V, check_finite=False)
         tm['solve'] = time.time() - t
         t = time.time(); S, gam = self.waves(X); tm['post'] = time.time() - t

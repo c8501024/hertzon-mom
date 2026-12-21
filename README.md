@@ -16,6 +16,10 @@ filters, couplers and feed networks with full electromagnetic coupling in second
   quasi-static image series plus a smooth Sommerfeld remainder, tabulated over distance.
 - **Mixed-potential integral equation with RWG basis functions** on a triangular mesh (gmsh). Analytic potential
   integrals handle the singular near terms. The frequency-independent part is computed only once.
+- **Vias to ground:** each via is a polygonal hole in the copper. Every wall facet carries a half-RWG function on
+  the copper that continues as a uniform vertical current down to the ground plane. The wall inductance comes
+  from the partial inductance of these strips and their ground images, in closed form along z. It agrees with
+  the exact tube formula within 1 % for 32 sides and within 2.5 % for the default 8.
 - **Losses:** conductor loss through the surface impedance, dielectric loss through the loss tangent.
 - **Far field:** radiation pattern, directivity, gain, realized gain and radiation efficiency over the infinite
   ground plane (`hertzon_mom.farfield.antenna_parameters`). The accepted power is taken from the port waves, so
@@ -90,7 +94,8 @@ resonance slightly, radiates into the lower half space and changes the pattern n
 {
   "h": 0.000508,
   "polys": [ { "type": "Polygon", "coordinates": [[[x, y], ...]] } ],
-  "ports": [ { "name": "1", "ref": [x, y], "axis": "X", "width": 0.00108 } ]
+  "ports": [ { "name": "1", "ref": [x, y], "axis": "X", "width": 0.00108 } ],
+  "vias": [ { "x": 0.015, "y": -0.012, "r": 0.0002, "n": 8 } ]
 }
 ```
 
@@ -135,7 +140,9 @@ Below about 5,000 unknowns the GPU gains little, because filling the matrix domi
 
 ## Limitations
 
-- One metal layer on a grounded slab. Multilayer stacks and vias are not implemented yet.
+- One metal layer on a grounded slab. Multilayer stacks are not implemented yet.
+- The far field includes the horizontal copper currents only. The vertical via currents are left out, which is
+  a small error for thin substrates.
 - The substrate and the ground plane are laterally infinite. Antennas at the board edge and finite ground planes
   are therefore outside the model.
 - Enclosures and dielectric bodies outside the layer stack cannot be modelled. Use 3D FEM for those.
@@ -158,7 +165,7 @@ tools/          extract_hertzon.py (Hertzon .hzn -> geometry JSON)
 tests/          pytest
 ```
 
-Run the tests with `pytest`. They take about 20 s.
+Run the tests with `pytest`. They take about 25 s.
 
 ## License
 

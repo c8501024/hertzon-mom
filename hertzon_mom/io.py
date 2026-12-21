@@ -7,6 +7,7 @@ def load_geometry(path_or_dict):
     """Geometry dict: {'h': substrate height (m), 'polys': [GeoJSON polygons in m], 'ports': [...]}.
 
     Each port: {'name', 'ref': [x, y] at the board edge (m), 'axis': 'X' or 'Y', 'width': line width (m)}.
+    Optional 'vias': [{'x', 'y', 'r' (m), 'n' (polygon sides, default 8)}], plated holes to the ground plane.
     """
     g = json.load(open(path_or_dict)) if not isinstance(path_or_dict, dict) else dict(path_or_dict)
     if 'h' not in g and 'h_mm' in g:      # early files stored metres under this key

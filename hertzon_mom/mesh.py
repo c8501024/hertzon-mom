@@ -1,7 +1,7 @@
 """Triangulate planar metal (shapely polygons, metres) with port feed lines and embedded delta-gap lines (gmsh)."""
 import numpy as np
 import gmsh
-from shapely.geometry import box, shape, Polygon, MultiPolygon
+from shapely.geometry import box, shape, Polygon, MultiPolygon, Point
 from shapely.ops import unary_union
 
 
@@ -16,8 +16,11 @@ def port_frame(port, metal):
 
 
 def build(polys, ports, feed_len, gap_from_end, edge_cell, max_cell, growth_dist=None, structured_feeds=True, n_across=None, feed_cell=None,
-          gap_width=None, gap_cell=None, gap_growth=None):
+          gap_width=None, gap_cell=None, gap_growth=None, vias=None):
     metal = unary_union([shape(p) if not isinstance(p, (Polygon, MultiPolygon)) else p for p in polys])
+    via_polys = [via_polygon(v) for v in (vias or [])]
+    if via_polys:
+        metal = metal.difference(unary_union(via_polys)).buffer(0)   # the barrel is the wall of a polygonal hole
     feeds, gaps = [], []
     for p in ports:
         d, t = port_frame(p, metal)
@@ -100,6 +103,18 @@ def build(polys, ports, feed_len, gap_from_end, edge_cell, max_cell, growth_dist
                 fld.setNumber(f4, 'SizeMin', gap_cell); fld.setNumber(f4, 'SizeMax', max_cell)
                 fld.setNumber(f4, 'DistMin', gap_cell); fld.setNumber(f4, 'DistMax', gap_growth or 4 * max_cell)
                 f5 = fld.add('Min'); fld.setNumbers(f5, 'FieldsList', [f2, f4]); bg = f5
+    if via_polys:
+        # cells along the via wall no larger than the wall facets
+        pv = []
+        for vp in via_polys:
+            for x, y in list(vp.exterior.coords)[:-1]: pv.append(occ.addPoint(x, y, 0))
+        occ.synchronize()
+        side = min(vp.exterior.length / (len(vp.exterior.coords) - 1) for vp in via_polys)
+        f6 = fld.add('Distance'); fld.setNumbers(f6, 'PointsList', pv)
+        f7 = fld.add('Threshold'); fld.setNumber(f7, 'InField', f6)
+        fld.setNumber(f7, 'SizeMin', side); fld.setNumber(f7, 'SizeMax', max_cell)
+        fld.setNumber(f7, 'DistMin', side); fld.setNumber(f7, 'DistMax', 4 * edge_cell)
+        f8 = fld.add('Min'); fld.setNumbers(f8, 'FieldsList', [bg, f7]); bg = f8
     fld.setAsBackgroundMesh(bg)
     gmsh.option.setNumber('Mesh.MeshSizeExtendFromBoundary', 0)
     gmsh.option.setNumber('Mesh.MeshSizeFromPoints', 0)
@@ -118,7 +133,16 @@ def build(polys, ports, feed_len, gap_from_end, edge_cell, max_cell, growth_dist
     gmsh.finalize()
     # drop unused nodes
     used = np.unique(tris); remap = -np.ones(len(nodes), int); remap[used] = np.arange(len(used))
-    return Mesh(nodes[used], remap[tris], gaps, allm)
+    msh = Mesh(nodes[used], remap[tris], gaps, allm)
+    if via_polys: msh.attach_vias(via_polys)
+    return msh
+
+
+def via_polygon(v):
+    """Regular n-gon with the same perimeter as the round barrel (keeps the wall inductance close)."""
+    n = int(v.get('n', 8)); r = v['r'] * np.pi / n / np.sin(np.pi / n)
+    a = np.arange(n) * 2 * np.pi / n + np.pi / n
+    return Polygon(np.c_[v['x'] + r * np.cos(a), v['y'] + r * np.sin(a)])
 
 
 class Mesh:
@@ -140,6 +164,7 @@ class Mesh:
                 ed.setdefault((min(a, b), max(a, b)), []).append((t, i))
         E = [(k, v) for k, v in ed.items() if len(v) == 2]
         self.Ne = len(E)
+        self.via_edges = np.zeros(0, int); self.via_of_edge = np.zeros(0, int)
         self.edge_nodes = np.array([k for k, _ in E])
         self.tp = np.array([v[0][0] for _, v in E]); self.ip = np.array([v[0][1] for _, v in E])
         self.tm = np.array([v[1][0] for _, v in E]); self.im = np.array([v[1][1] for _, v in E])
@@ -152,6 +177,32 @@ class Mesh:
         v = nodes[self.edge_nodes[:, 1]] - nodes[self.edge_nodes[:, 0]]
         n = np.stack([v[:, 1], -v[:, 0]], 1) / self.elen[:, None]
         s = np.sign(np.sum(n * (self.cent[self.tm] - self.cent[self.tp]), 1)); self.enorm = n * s[:, None]
+
+    def attach_vias(self, via_polys, tol=1e-9):
+        """Add one basis per wall facet: half-RWG on the metal triangle, flowing out through the hole edge and
+        continuing as a uniform vertical strip current down to the ground plane."""
+        from shapely.geometry import LineString
+        walls = []   # (triangle, local vertex, node a, node b, via index)
+        for t in range(len(self.tris)):
+            for i in range(3):
+                if self.tedge[t, i] >= 0: continue
+                a, b = self.tris[t, (i + 1) % 3], self.tris[t, (i + 2) % 3]
+                mid = 0.5 * (self.nodes[a] + self.nodes[b])
+                for k, vp in enumerate(via_polys):
+                    if vp.exterior.distance(Point(*mid)) < 1e-7 * vp.length + tol:
+                        walls.append((t, i, a, b, k)); break
+        n0 = self.Ne; nw = len(walls)
+        self.Ne += nw
+        self.edge_nodes = np.vstack([self.edge_nodes, np.array([[a, b] for _, _, a, b, _ in walls]).reshape(-1, 2)])
+        L = np.linalg.norm(self.nodes[self.edge_nodes[n0:, 0]] - self.nodes[self.edge_nodes[n0:, 1]], axis=1)
+        self.elen = np.concatenate([self.elen, L])
+        self.tp = np.concatenate([self.tp, [w[0] for w in walls]]).astype(int)
+        self.ip = np.concatenate([self.ip, [w[1] for w in walls]]).astype(int)
+        self.tm = np.concatenate([self.tm, -np.ones(nw, int)]); self.im = np.concatenate([self.im, -np.ones(nw, int)])
+        self.enorm = np.vstack([self.enorm, np.zeros((nw, 2))])
+        for k, (t, i, a, b, _) in enumerate(walls):
+            self.tedge[t, i] = n0 + k; self.tsign[t, i] = 1.0
+        self.via_edges = np.arange(n0, n0 + nw); self.via_of_edge = np.array([w[4] for w in walls], int)
 
     def gap_edges(self, k, tol=1e-9):
         a, b = map(np.asarray, self.gaps[k]); u = (b - a) / np.linalg.norm(b - a)
