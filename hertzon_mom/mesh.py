@@ -23,6 +23,33 @@ def port_frame(port, metal):
     return d, np.array([-d[1], d[0]])
 
 
+RING_TOL = 1e-7   # m: vertices closer than this are one (gmsh merges points within its own tolerance, 1e-8 m,
+                  # and then cannot create the edge between them)
+
+
+def clean_ring(coords, tol: float = RING_TOL) -> list:
+    """Vertices of a closed ring without the repeated last one, without vertices closer than tol to the previous
+    one and without collinear ones."""
+    pts = [np.asarray(c[:2], float) for c in list(coords)[:-1]]
+    out = []
+    for q in pts:
+        if not out or np.hypot(*(q - out[-1])) >= tol:
+            out.append(q)
+    while len(out) > 1 and np.hypot(*(out[0] - out[-1])) < tol:
+        out.pop()
+    changed = True
+    while changed and len(out) > 3:
+        changed = False
+        for i in range(len(out)):
+            a, b, c = out[i - 1], out[i], out[(i + 1) % len(out)]
+            ab, bc, ac = b - a, c - b, c - a
+            if ab @ bc > 0 and abs(ac[0] * ab[1] - ac[1] * ab[0]) <= 1e-2 * tol * np.hypot(*ac):   # b on a-c
+                out.pop(i)
+                changed = True
+                break
+    return [(float(x), float(y)) for x, y in out]
+
+
 def build(polys, ports, feed_len, gap_from_end, edge_cell, max_cell, growth_dist=None, structured_feeds=True, n_across=None, feed_cell=None,
           gap_width=None, gap_cell=None, gap_growth=None, vias=None, attach=True):
     metal = unary_union([shape(p) if not isinstance(p, (Polygon, MultiPolygon)) else p for p in polys])
@@ -60,7 +87,9 @@ def build(polys, ports, feed_len, gap_from_end, edge_cell, max_cell, growth_dist
     for g in geoms:
         loops = []
         for ring in [g.exterior] + list(g.interiors):
-            pts = list(ring.coords)[:-1]
+            pts = clean_ring(ring.coords)
+            if len(pts) < 3:
+                continue
             pid = [occ.addPoint(x, y, 0) for x, y in pts]
             lid = [occ.addLine(pid[i], pid[(i + 1) % len(pid)]) for i in range(len(pid))]
             loops.append(occ.addCurveLoop(lid))
