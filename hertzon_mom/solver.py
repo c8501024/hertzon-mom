@@ -1,0 +1,427 @@
+"""Model set-up, port extraction and frequency sweeps: geometry JSON -> S-parameters at the port reference planes."""
+import json, time
+import numpy as np
+import scipy.linalg as sla
+from shapely.geometry import shape
+from .greens import SlabGreens, MU0, EPS0
+from . import mesh as M
+from . import integrals as F
+
+
+def zc_hj(w, h, er):
+    """Hammerstad-Jensen static microstrip impedance (zero thickness)."""
+    u = w / h
+    a = 1 + np.log((u**4 + (u / 52)**2) / (u**4 + 0.432)) / 49 + np.log(1 + (u / 18.1)**3) / 18.7
+    b = 0.564 * ((er - 0.9) / (er + 3))**0.053
+    ee = (er + 1) / 2 + (er - 1) / 2 * (1 + 10 / u)**(-a * b)
+    fu = 6 + (2 * np.pi - 6) * np.exp(-(30.666 / u)**0.7528)
+    z01 = 60 * np.log(fu / u + np.sqrt(1 + (2 / u)**2))
+    return z01 / np.sqrt(ee), ee
+
+
+class Model:
+    def __init__(self, geo, eps_r, tand, sigma=None, feed_len=None, edge_cell=None, max_cell=None, fmax=None, fmin=None,
+                 gap_width=None, gap_cell=None, gap_growth=None, mesh_level='fast'):
+        g = json.load(open(geo)) if isinstance(geo, str) else geo
+        self.h = g['h'] if 'h' in g else g['h_mm']; self.er, self.tand, self.sigma = eps_r, tand, sigma
+        self.ports = g['ports']
+        polys = [shape(p) for p in g['polys']]
+        wmin = min(p['width'] for p in self.ports)
+        lam_g = 3e8 / fmax / np.sqrt((eps_r + 1) / 2)
+        self.edge_cell = edge_cell or min(wmin / 3, 3 * self.h)
+        self.max_cell = max_cell or lam_g / 15
+        self.feed_len = feed_len or max(10 * wmin, 0.35 * 3e8 / (fmin or fmax) / np.sqrt(eps_r))
+        t = time.time()
+        if mesh_level == 'accurate' and gap_width is None:
+            # refine only along copper edges facing slots narrower than 3 h (measured: converged band edges at ~1/3 of
+            # the unknowns of a global refinement)
+            gap_width, gap_cell, gap_growth = 3 * self.h, 0.4 * self.edge_cell, 2 * self.edge_cell
+        elif mesh_level not in ('fast', 'accurate'):
+            raise ValueError("mesh_level must be 'fast' or 'accurate'")
+        self.mesh_level = mesh_level
+        self.mesh = M.build(polys, self.ports, self.feed_len, 0.4 * wmin, self.edge_cell, self.max_cell, gap_width=gap_width, gap_cell=gap_cell, gap_growth=gap_growth)
+        self.t_mesh = time.time() - t
+        m = self.mesh
+        self.P = m.nodes[m.tris].astype(float)
+        b = m.outline.bounds; self.rmax = np.hypot(b[2] - b[0], b[3] - b[1])
+        self.gap = [m.gap_edges(k) for k in range(len(self.ports))]
+        self.G = F.gram(m) if sigma else None
+        t = time.time()
+        g0 = SlabGreens.__new__(SlabGreens); g0.h = self.h; g0.er = eps_r * (1 - 1j * tand)
+        self._qs_consts(g0)
+        self.near_fac = 3.0
+        self.ptr, self.qidx = F.near_pairs(m.cent, m.diam, self.near_fac)
+        self.PAn, self.PQn = F.near_qs(self.P, m.area, m.cent, m.diam, F.Q7, F.W7, self.a_d, self.a_c, self.q_d, self.q_c,
+                                       self.near_fac, self.ptr, self.qidx)
+        self.t_pre = time.time() - t
+        self._sampling()
+
+    def _qs_consts(self, g):
+        er = g.er; h = self.h; K = (1 - er) / (1 + er); cq = 2 / (er + 1) / (4 * np.pi * EPS0)
+        d, c = [0.0], [cq]; n = 1
+        while abs(K) ** (n - 1) > 1e-7 and n < 400:
+            d.append(2 * n * h); c.append(cq * (K - 1) * K ** (n - 1)); n += 1
+        self.q_d = np.array(d); self.q_c = np.array(c, complex)
+        self.a_d = np.array([0.0, 2 * h]); self.a_c = np.array([1, -1], complex) * MU0 / (4 * np.pi)
+
+    def _sampling(self):
+        """Sparse matrices that map RWG coefficients to the inward line current at the fit cuts of each port."""
+        from scipy.sparse import csr_matrix
+        m = self.mesh; Pn = m.nodes[m.tris]; self.samp = []
+        for k, p in enumerate(self.ports):
+            w = p['width']; mg = max(3 * w, 6 * self.h); sg = self.feed_len - 0.4 * w
+            s = np.linspace(mg, sg - mg, 41); u = (np.arange(60) + 0.5) / 60 - 0.5
+            rows, cols, vals = [], [], []
+            for a, si in enumerate(s):
+                pts = np.array(p['ref'])[None, :] + p['d'][None, :] * si + p['t'][None, :] * (u[:, None] * w)
+                for r in pts:
+                    d = Pn - r
+                    c0 = d[:, 1, 0] * d[:, 2, 1] - d[:, 1, 1] * d[:, 2, 0]
+                    c1 = d[:, 2, 0] * d[:, 0, 1] - d[:, 2, 1] * d[:, 0, 0]
+                    c2 = d[:, 0, 0] * d[:, 1, 1] - d[:, 0, 1] * d[:, 1, 0]
+                    t = np.where((c0 >= -1e-18) & (c1 >= -1e-18) & (c2 >= -1e-18))[0][0]
+                    for i in range(3):
+                        e = m.tedge[t, i]
+                        if e < 0: continue
+                        fvec = m.tsign[t, i] * m.elen[e] / (2 * m.area[t]) * (r - Pn[t, i])
+                        rows.append(a); cols.append(e); vals.append(fvec @ (-p['d']) * w / 60)
+            self.samp.append((-s, csr_matrix((vals, (rows, cols)), shape=(len(s), m.Ne))))
+
+    def assemble(self, f, far_fac=8.0):
+        """Full impedance matrix Z(f) (incl. surface impedance) and excitation V."""
+        m = self.mesh
+        g = SlabGreens(f, self.er, self.tand, self.h, self.rmax)
+        r = g.tab_rho[1:]; lr0 = np.log(r[0]); dlr = np.log(r[-1] / r[0]) / (len(r) - 1)
+        Z = F.fill_f(self.P, m.area, m.cent, m.diam, m.tedge, m.tsign.astype(float), m.elen, m.Ne,
+                     F.Q7, F.W7, F.Q3, F.W3, self.ptr, self.qidx, self.PAn, self.PQn, lr0, dlr, len(r),
+                     g.remA[1:].real.copy(), g.remA[1:].imag.copy(), g.remq[1:].real.copy(), g.remq[1:].imag.copy(),
+                     g.totA[1:].real.copy(), g.totA[1:].imag.copy(), g.totq[1:].real.copy(), g.totq[1:].imag.copy(),
+                     complex(g.remA[0]), complex(g.remq[0]), 2 * np.pi * f, far_fac)
+        if self.sigma:
+            w = 2 * np.pi * f; Zs = (1 + 1j) * np.sqrt(w * MU0 / (2 * self.sigma))
+            Z += Zs * self.G
+        return Z
+
+    def excitation(self):
+        m = self.mesh
+        V = np.zeros((m.Ne, len(self.ports)), complex)
+        for k, p in enumerate(self.ports):
+            e = self.gap[k]
+            V[e, k] = m.elen[e] * np.sign(m.enorm[e] @ (-p['d']))
+        return V
+
+    def solve(self, f, near_fac=3.0, far_fac=8.0):
+        m = self.mesh; tm = {}
+        t = time.time(); g = SlabGreens(f, self.er, self.tand, self.h, self.rmax); tm['greens'] = time.time() - t
+        r = g.tab_rho[1:]; lr0 = np.log(r[0]); dlr = np.log(r[-1] / r[0]) / (len(r) - 1)
+        t = time.time()
+        Z = F.fill_f(self.P, m.area, m.cent, m.diam, m.tedge, m.tsign.astype(float), m.elen, m.Ne,
+                     F.Q7, F.W7, F.Q3, F.W3, self.ptr, self.qidx, self.PAn, self.PQn, lr0, dlr, len(r),
+                     g.remA[1:].real.copy(), g.remA[1:].imag.copy(), g.remq[1:].real.copy(), g.remq[1:].imag.copy(),
+                     g.totA[1:].real.copy(), g.totA[1:].imag.copy(), g.totq[1:].real.copy(), g.totq[1:].imag.copy(),
+                     complex(g.remA[0]), complex(g.remq[0]), 2 * np.pi * f, far_fac)
+        tm['fill'] = time.time() - t
+        if self.sigma:
+            w = 2 * np.pi * f; Zs = (1 + 1j) * np.sqrt(w * MU0 / (2 * self.sigma))
+            Z = Z + Zs * self.G
+        V = np.zeros((m.Ne, len(self.ports)), complex)
+        for k, p in enumerate(self.ports):
+            e = self.gap[k]
+            V[e, k] = m.elen[e] * np.sign(m.enorm[e] @ (-p['d']))  # field pointing inward along the feed
+        t = time.time(); lu = sla.lu_factor(Z, check_finite=False, overwrite_a=True); X = sla.lu_solve(lu, V, check_finite=False)
+        tm['solve'] = time.time() - t
+        t = time.time(); S, gam = self.waves(X); tm['post'] = time.time() - t
+        return S, gam, tm, X
+
+    def line_current(self, X, k, s):
+        """Current flowing inward (toward the circuit) through the cut at distance s from the reference plane."""
+        p = self.ports[k]; m = self.mesh; w = p['width']
+        u = (np.arange(60) + 0.5) / 60 - 0.5
+        pts = np.array(p['ref'])[None, :] + p['d'][None, :] * s + p['t'][None, :] * (u[:, None] * w)
+        J = m.current_density(X, pts)  # (60,2,K)
+        Jn = np.einsum('mik,i->mk', J, -p['d'])
+        return Jn.mean(0) * w
+
+    def waves(self, X, fmin_window=None, gam_given=None, data=None, gam_start=None):
+        from scipy.optimize import minimize
+        npt = len(self.ports); A = np.zeros((npt, npt), complex); B = np.zeros((npt, npt), complex)
+        if data is None: data = [(x, Mk @ X) for x, Mk in self.samp]
+        def resid(gam, x, I):
+            e1 = np.exp(-gam * x); e2 = 1.0 / e1
+            E = np.stack([e1, e2], 1)
+            a = np.vdot(e1, e1).real; b = np.vdot(e1, e2); d = np.vdot(e2, e2).real
+            r1 = e1.conj() @ I; r2 = e2.conj() @ I; det = a * d - abs(b) ** 2
+            coef = np.stack([(d * r1 - b * r2) / det, (a * r2 - b.conjugate() * r1) / det])
+            return E, coef, np.linalg.norm(I - E @ coef) ** 2 / np.linalg.norm(I) ** 2
+        # Prony start (all ports pooled), then joint variable-projection fit of one gamma per port width
+        x0, I0 = data[0]; dx = x0[1] - x0[0]
+        lhs = np.concatenate([d[1][1:-1].ravel() for d in data]); rhs = np.concatenate([(d[1][2:] + d[1][:-2]).ravel() for d in data])
+        c = np.vdot(lhs, rhs) / np.vdot(lhs, lhs); z = c / 2 + np.sqrt(c * c / 4 - 1 + 0j)
+        g0 = np.log(z) / dx; g0 = -g0 if g0.imag < 0 else g0
+        widths = sorted(set(round(p['width'], 9) for p in self.ports)); gam_w = {}
+        if gam_given is not None:
+            gam_w = gam_given; widths = []
+        for wv in widths:
+            ks = [k for k, p in enumerate(self.ports) if round(p['width'], 9) == wv]
+            fun = lambda v: sum(resid(v[0] + 1j * v[1], *data[k])[2] for k in ks)
+            if gam_start is None:
+                r = minimize(fun, [abs(g0.real), g0.imag], method='Nelder-Mead', options={'xatol': 1e-6, 'fatol': 1e-14, 'maxiter': 400})
+            else:
+                # warm start: Levenberg-Marquardt on the projected residual vector
+                from scipy.optimize import least_squares
+                def vec(v):
+                    out = []
+                    for k in ks:
+                        E, coef, _ = resid(v[0] + 1j * v[1], *data[k]); I = data[k][1]
+                        rr = ((I - E @ coef) / np.linalg.norm(I)).ravel(); out += [rr.real, rr.imag]
+                    return np.concatenate(out)
+                r = least_squares(vec, [gam_start[wv].real, gam_start[wv].imag], method='lm', xtol=1e-12, ftol=1e-14)
+            gam_w[wv] = r.x[0] + 1j * r.x[1]
+        gams = []
+        for k, p in enumerate(self.ports):
+            gam = gam_w[round(p['width'], 9)]; gams.append(gam)
+            E, coef, _ = resid(gam, *data[k])
+            A[k] = coef[0]; B[k] = -coef[1]
+        S = B @ np.linalg.inv(A)
+        self._last_gam_w = gam_w
+        return S, np.array(gams)
+
+
+def renorm(S, zc, z0=50.0):
+    n = S.shape[0]; I = np.eye(n)
+    Z = zc * (I + S) @ np.linalg.inv(I - S)
+    return (Z - z0 * I) @ np.linalg.inv(Z + z0 * I)
+
+
+def aaa(z, F, tol=1e-10, mmax=None):
+    """Set-valued AAA. z (M,), F (M, E) -> callable r(zz) -> (len(zz), E)."""
+    M, E = F.shape; mmax = mmax or M // 2
+    J = []; R = np.tile(F.mean(0), (M, 1)); scale = np.abs(F).max()
+    for _ in range(mmax):
+        err = np.abs(F - R).max(1); err[J] = -1
+        j = int(np.argmax(err)); J.append(j)
+        I = np.setdiff1d(np.arange(M), J)
+        C = 1 / (z[I, None] - z[None, J])
+        A = np.vstack([(F[I, e][:, None] - F[J, e][None, :]) * C for e in range(E)])
+        _, _, Vh = np.linalg.svd(A, full_matrices=False); w = Vh[-1].conj()
+        N = C @ (w[:, None] * F[J]); D = C @ w
+        R = F.copy(); R[I] = N / D[:, None]
+        if np.abs(F - R).max() <= tol * scale: break
+    zJ, FJ = z[J], F[J]
+    def r(zz):
+        zz = np.asarray(zz, float); C = 1 / (zz[:, None] - zJ[None, :])
+        out = (C @ (w[:, None] * FJ)) / (C @ w)[:, None]
+        hit = np.isinf(C).any(1)
+        for i in np.where(hit)[0]: out[i] = FJ[np.argmin(abs(zJ - zz[i]))]
+        return out
+    return r
+
+
+def adaptive_sweep(model, fmin, fmax, n0=5, tol=2e-3, nmax=40, ngrid=201, log=print):
+    zc, _ = zc_hj(model.ports[0]['width'], model.h, model.er)
+    fs, Ss, t_sol = [], [], 0.0
+    def run(f):
+        nonlocal t_sol
+        t = time.time(); S, gam, tm, X = model.solve(f); t_sol += time.time() - t
+        fs.append(f); Ss.append(renorm(S, zc))
+    for f in np.linspace(fmin, fmax, n0): run(f)
+    grid = np.linspace(fmin, fmax, ngrid); prev = None; ok = 0
+    while len(fs) < nmax:
+        z = (np.array(fs) - fmin) / (fmax - fmin); o = np.argsort(z)
+        F = np.array(Ss)[o].reshape(len(fs), -1)
+        r = aaa(z[o], F); cur = r((grid - fmin) / (fmax - fmin))
+        if prev is not None:
+            d = np.abs(cur - prev).max(1)
+            far = np.min(np.abs(grid[:, None] - np.array(fs)[None, :]), 1) > (fmax - fmin) / (4 * ngrid)
+            d[~far] = 0
+            if d.max() < tol:
+                ok += 1
+                if ok >= 2: break
+            else: ok = 0
+            fn = grid[int(np.argmax(d))]
+        else:
+            g = np.sort(fs); k = int(np.argmax(np.diff(g))); fn = (g[k] + g[k + 1]) / 2
+        if ok and d.max() < tol:
+            g = np.sort(fs); k = int(np.argmax(np.diff(g))); fn = (g[k] + g[k + 1]) / 2
+        prev = cur
+        run(fn)
+    z = (np.array(fs) - fmin) / (fmax - fmin); o = np.argsort(z)
+    r = aaa(z[o], np.array(Ss)[o].reshape(len(fs), -1))
+    n = model.S_shape = Ss[0].shape[0]
+    return grid, r((grid - fmin) / (fmax - fmin)).reshape(len(grid), n, n), np.array(fs), t_sol
+
+
+def _have_gpu():
+    try:
+        import cupy
+        return cupy.cuda.runtime.getDeviceCount() > 0
+    except Exception:
+        return False
+
+
+class _LU32:
+    """Single-precision LU (GPU via cuSOLVER if available, else CPU); solve returns complex128."""
+    def __init__(self, W, gpu=False):
+        self.gpu = gpu
+        if gpu:
+            import cupy as cp
+            from cupyx.scipy.linalg import lu_factor
+            self.lu = lu_factor(cp.asarray(W.astype(np.complex64)), overwrite_a=True, check_finite=False)
+        else:
+            self.lu = sla.lu_factor(W.astype(np.complex64), check_finite=False, overwrite_a=True)
+
+    def solve(self, b):
+        if self.gpu:
+            import cupy as cp
+            from cupyx.scipy.linalg import lu_solve
+            return cp.asnumpy(lu_solve(self.lu, cp.asarray(b.astype(np.complex64)), check_finite=False)).astype(complex)
+        return sla.lu_solve(self.lu, b.astype(np.complex64), check_finite=False).astype(complex)
+
+
+def _lag(x, nodes):
+    c = np.ones(len(nodes))
+    for i in range(len(nodes)):
+        for j in range(len(nodes)):
+            if i != j: c[i] *= (x - nodes[j]) / (nodes[i] - nodes[j])
+    return c
+
+
+def rb_sweep(model, fmin, fmax, nnodes=None, tol=1e-4, ngrid=201, kmax=40, log=None, reuse_lu=None, gpu=None):
+    """Reduced-basis frequency sweep.
+
+    w*Z(w) is interpolated in frequency from nnodes Chebyshev fills (it is nearly polynomial in w).
+    Galerkin projection on the span of full solutions; greedy choice of the next full solve by the
+    residual of the reduced solution on the whole grid. Returns grid, S (renormalised to 50 ohm), snapshot freqs, timings.
+    """
+    nnodes = nnodes or (4 if fmax / fmin < 1.6 else 5)
+    # LU reuse (GMRES with an earlier LU as preconditioner) only pays off for large N: measured at N~3000 it needs
+    # 30-60 iterations per port, slower than a fresh single-precision LU
+    if reuse_lu is None: reuse_lu = model.mesh.Ne > 8000
+    if gpu is None: gpu = _have_gpu()
+    if gpu: reuse_lu = False   # measured on RTX 2080 Ti: GMRES reuse mostly fails at large N, fresh GPU LU is cheaper
+    tm = {'fill': 0.0, 'lu': 0.0, 'proj': 0.0, 'greedy': 0.0, 'waves': 0.0}
+    zc, _ = zc_hj(model.ports[0]['width'], model.h, model.er)
+    xn = np.cos((2 * np.arange(nnodes) + 1) * np.pi / (2 * nnodes))
+    fn = (fmin + fmax) / 2 + (fmax - fmin) / 2 * xn
+    t = time.time()
+    Wn = [model.assemble(f) * (2 * np.pi * f) for f in fn]
+    tm['fill'] += time.time() - t
+    V = model.excitation(); N, P = V.shape
+    grid = np.linspace(fmin, fmax, ngrid)
+    C = np.array([_lag((2 * f - fmin - fmax) / (fmax - fmin), xn) for f in grid])  # (ngrid, nnodes)
+    om = 2 * np.pi * grid
+    Q = np.zeros((N, 0), complex); B = [np.zeros((N, 0), complex) for _ in range(nnodes)]
+    snaps = []
+    from scipy.linalg.blas import zaxpy
+    def Wf(f):
+        c = _lag((2 * f - fmin - fmax) / (fmax - fmin), xn)
+        W = Wn[0] * c[0]
+        Wr = W.reshape(-1)
+        for l in range(1, nnodes): zaxpy(Wn[l].reshape(-1), Wr, a=complex(c[l]))
+        return W
+    f_new = (fmin + fmax) / 2; lus = []; y_new = None
+    vv = np.linalg.norm(V, axis=0) ** 2
+    while True:
+        t = time.time()
+        W = Wf(f_new); rhs = 2 * np.pi * f_new * V
+        X = None
+        if lus and reuse_lu:
+            # reuse the LU of the nearest earlier snapshot as preconditioner; start from the reduced solution
+            from scipy.sparse.linalg import gmres, LinearOperator
+            j = int(np.argmin([abs(fl - f_new) for fl, _ in lus])); lu0 = lus[j][1]
+            Mop = LinearOperator((N, N), matvec=lambda v: lu0.solve(v), dtype=complex)
+            Aop = LinearOperator((N, N), matvec=lambda v: W @ v, dtype=complex)
+            X = np.zeros((N, P), complex); ok = True; it_tot = 0
+            for p in range(P):
+                cnt = [0]
+                x0 = Q @ y_new[:, p] if y_new is not None else None
+                xp, info = gmres(Aop, rhs[:, p], x0=x0, M=Mop, rtol=1e-9, restart=80, maxiter=2,
+                                 callback=lambda r: cnt.__setitem__(0, cnt[0] + 1), callback_type='pr_norm')
+                it_tot += cnt[0]; X[:, p] = xp
+                if np.linalg.norm(rhs[:, p] - W @ xp) > 1e-8 * np.linalg.norm(rhs[:, p]): ok = False; break
+            tm.setdefault('gmres_its', []).append(it_tot if ok else -it_tot)
+            if not ok: X = None
+        if X is None:
+            # single-precision LU + iterative refinement in double
+            lu = _LU32(W, gpu)
+            if reuse_lu: lus.append((f_new, lu))
+            tm['n_lu'] = tm.get('n_lu', 0) + 1
+            X = lu.solve(rhs)
+            for _ in range(6):
+                R = rhs - W @ X
+                if np.linalg.norm(R) < 1e-10 * np.linalg.norm(rhs): break
+                X += lu.solve(R)
+        tm.setdefault('refine_res', []).append(float(np.linalg.norm(rhs - W @ X) / np.linalg.norm(rhs)))
+        del W
+        tm['lu'] += time.time() - t; snaps.append(f_new)
+        t = time.time()
+        for _ in range(2):
+            X = X - Q @ (Q.conj().T @ X)
+        Xq, _ = np.linalg.qr(X)
+        Q = np.hstack([Q, Xq])
+        for l in range(nnodes): B[l] = np.hstack([B[l], Wn[l] @ Xq])
+        m_ = Q.shape[1]
+        A = np.array([Q.conj().T @ B[l] for l in range(nnodes)])          # (n, m, m)
+        Gm = np.array([[B[l].conj().T @ B[k] for k in range(nnodes)] for l in range(nnodes)])  # (n, n, m, m)
+        H = np.array([B[l].conj().T @ V for l in range(nnodes)])           # (n, m, P)
+        QV = Q.conj().T @ V
+        tm['proj'] += time.time() - t
+        t = time.time()
+        Ar = np.einsum('gl,lij->gij', C, A)
+        Y = np.linalg.solve(Ar, om[:, None, None] * QV[None])               # (ngrid, m, P)
+        Gr = np.einsum('gl,gk,lkij->gij', C.conj(), C, Gm)
+        Hr = np.einsum('gl,lip->gip', C.conj(), H)
+        quad = np.einsum('gip,gij,gjp->gp', Y.conj(), Gr, Y).real
+        cross = np.einsum('gip,gip->gp', Y.conj(), Hr).real * om[:, None]
+        res = np.sqrt(np.maximum(quad - 2 * cross + om[:, None] ** 2 * vv[None], 0)) / (om[:, None] * np.sqrt(vv)[None])
+        err = res.max(1)
+        err[np.isin(grid, snaps)] = 0
+        tm['greedy'] += time.time() - t
+        if log: log(f'k={len(snaps)} m={m_} maxres={err.max():.2e} at {grid[err.argmax()]/1e9:.4f} GHz')
+        if err.max() < tol or len(snaps) >= kmax: break
+        f_new = grid[int(err.argmax())]; y_new = Y[int(err.argmax())]
+    t = time.time()
+    MQ = [(x, Mk @ Q) for x, Mk in model.samp]                 # port samples of the basis (41, m)
+    dat = lambda i: [(x, MQk @ Y[i]) for x, MQk in MQ]
+    # per-frequency joint gamma fit (as in the direct solver), warm-started from the neighbouring frequency
+    S = np.zeros((ngrid, P, P), complex); gs = None
+    for i in range(ngrid):
+        S[i] = renorm(model.waves(None, data=dat(i), gam_start=gs)[0], zc); gs = model._last_gam_w
+    tm['waves'] += time.time() - t
+    tm['gpu'] = bool(gpu); tm['N'] = int(N)
+    return grid, S, np.array(snaps), tm, err
+
+
+def fit_gamma_global(model, grid, xs, I_all, fmin, fmax, nsub=31):
+    """gamma(f) = alpha(f) + j*w/c*n(f), n and alpha quadratic in f; variable projection over all ports of one width."""
+    from scipy.optimize import minimize
+    sub = np.unique(np.linspace(0, len(grid) - 1, nsub).astype(int))
+    xf = (2 * grid - fmin - fmax) / (fmax - fmin); w = 2 * np.pi * grid / 299792458.0
+    widths = sorted(set(round(p['width'], 9) for p in model.ports)); out = {}
+    def gam_of(v, i):
+        x = xf[i]; return abs(v[3]) + 1j * w[i] * (v[0] + v[1] * x + v[2] * x * x)
+    for wv in widths:
+        ks = [k for k, p in enumerate(model.ports) if round(p['width'], 9) == wv]
+        D = [(xs[k], I_all[k][sub]) for k in ks]   # I (nsub, 41, P)
+        def obj(v):
+            g = gam_of(v, sub)                                     # (nsub,)
+            tot = 0.0
+            for x, I in D:
+                e1 = np.exp(-g[:, None] * x[None]); e2 = np.exp(g[:, None] * x[None])
+                E = np.stack([e1, e2], -1)                          # (nsub, 41, 2)
+                EH = E.conj().transpose(0, 2, 1)
+                coef = np.linalg.solve(EH @ E, EH @ I)
+                r = I - E @ coef
+                tot += np.sum(np.abs(r) ** 2 / np.sum(np.abs(I) ** 2, axis=1, keepdims=True))
+            return tot
+        n0 = np.sqrt(zc_hj(wv, model.h, model.er.real if np.iscomplexobj(model.er) else model.er)[1])
+        best = None
+        for st in [[n0, 0, 0, 0.05]]:
+            r = minimize(obj, st, method='Nelder-Mead', options={'xatol': 1e-7, 'fatol': 1e-12, 'maxiter': 4000, 'maxfev': 6000, 'adaptive': True})
+            best = r if best is None or r.fun < best.fun else best
+        v = best.x; model._gam_fit = (wv, v, best.fun)
+        out[wv] = v
+    def gfun(f):
+        x = (2 * f - fmin - fmax) / (fmax - fmin); ww = 2 * np.pi * f / 299792458.0
+        return {wv: abs(v[3]) + 1j * ww * (v[0] + v[1] * x + v[2] * x * x) for wv, v in out.items()}
+    return gfun

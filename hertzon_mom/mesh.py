@@ -1,0 +1,182 @@
+"""Triangulate planar metal (shapely polygons, metres) with port feed lines and embedded delta-gap lines (gmsh)."""
+import numpy as np
+import gmsh
+from shapely.geometry import box, shape, Polygon, MultiPolygon
+from shapely.ops import unary_union
+
+
+def port_frame(port, metal):
+    """Outward unit vector d and transverse unit t of a port at the edge of the metal."""
+    x, y = port['ref']; bx0, by0, bx1, by1 = metal.bounds
+    if port['axis'] == 'X':
+        d = np.array([-1.0, 0.0]) if abs(x - bx0) < abs(x - bx1) else np.array([1.0, 0.0])
+    else:
+        d = np.array([0.0, -1.0]) if abs(y - by0) < abs(y - by1) else np.array([0.0, 1.0])
+    return d, np.array([-d[1], d[0]])
+
+
+def build(polys, ports, feed_len, gap_from_end, edge_cell, max_cell, growth_dist=None, structured_feeds=True, n_across=None, feed_cell=None,
+          gap_width=None, gap_cell=None, gap_growth=None):
+    metal = unary_union([shape(p) if not isinstance(p, (Polygon, MultiPolygon)) else p for p in polys])
+    feeds, gaps = [], []
+    for p in ports:
+        d, t = port_frame(p, metal)
+        r = np.array(p['ref']); w = p['width']
+        a = r - t * w / 2; b = r + t * w / 2 + d * feed_len
+        feeds.append(box(min(a[0], b[0]), min(a[1], b[1]), max(a[0], b[0]), max(a[1], b[1])))
+        g = r + d * (feed_len - gap_from_end)
+        gaps.append((g - t * w / 2, g + t * w / 2))
+        p['d'], p['t'] = d, t
+    allm = unary_union([metal] + feeds).buffer(0)
+    if structured_feeds:
+        circ = metal.difference(unary_union(feeds)).buffer(0)
+        geoms = (list(circ.geoms) if circ.geom_type == 'MultiPolygon' else [circ]) + feeds
+    else:
+        geoms = list(allm.geoms) if allm.geom_type == 'MultiPolygon' else [allm]
+
+    gmsh.initialize(); gmsh.option.setNumber('General.Terminal', 0)
+    gmsh.model.add('m'); occ = gmsh.model.occ
+    surfs = []
+    for g in geoms:
+        loops = []
+        for ring in [g.exterior] + list(g.interiors):
+            pts = list(ring.coords)[:-1]
+            pid = [occ.addPoint(x, y, 0) for x, y in pts]
+            lid = [occ.addLine(pid[i], pid[(i + 1) % len(pid)]) for i in range(len(pid))]
+            loops.append(occ.addCurveLoop(lid))
+        surfs.append(occ.addPlaneSurface(loops))
+    glines = []
+    for a, b in gaps:
+        pa = occ.addPoint(a[0], a[1], 0); pb = occ.addPoint(b[0], b[1], 0)
+        glines.append(occ.addLine(pa, pb))
+    occ.fragment([(2, s) for s in surfs], [(1, l) for l in glines])
+    occ.removeAllDuplicates()
+    occ.synchronize()
+    fsurf = []
+    if structured_feeds:
+        for dim, tag in gmsh.model.getEntities(2):
+            cx, cy, _ = occ.getCenterOfMass(2, tag)
+            from shapely.geometry import Point
+            if any(fb.buffer(-1e-9).contains(Point(cx, cy)) for fb in feeds):
+                fsurf.append(tag)
+        na = n_across or 3
+        fc = feed_cell or max_cell
+        for tag in fsurf:
+            cs = gmsh.model.getBoundary([(2, tag)], oriented=False)
+            for _, c in cs:
+                c = abs(c); b = gmsh.model.getBoundingBox(1, c)
+                L = max(b[3] - b[0], b[4] - b[1])
+                # transverse edges (length = feed width) get na cells, longitudinal ones ~fc
+                wmin = min(p['width'] for p in ports)
+                n = na if abs(L - wmin) < 1e-9 or L < 1.5 * wmin else max(2, int(np.ceil(L / fc)))
+                gmsh.model.mesh.setTransfiniteCurve(c, n + 1)
+            gmsh.model.mesh.setTransfiniteSurface(tag)
+    # boundary curves (edges of the copper) for the size field: all curves on surface boundaries
+    bnd = gmsh.model.getBoundary(gmsh.model.getEntities(2), oriented=False, combined=True)
+    fcurves = set(abs(c[1]) for c in gmsh.model.getBoundary([(2, t) for t in fsurf], oriented=False, combined=False)) if fsurf else set()
+    bcurves = [abs(c[1]) for c in bnd if abs(c[1]) not in fcurves]
+    fld = gmsh.model.mesh.field
+    f1 = fld.add('Distance'); fld.setNumbers(f1, 'CurvesList', bcurves); fld.setNumber(f1, 'Sampling', 200)
+    f2 = fld.add('Threshold'); fld.setNumber(f2, 'InField', f1)
+    fld.setNumber(f2, 'SizeMin', edge_cell); fld.setNumber(f2, 'SizeMax', max_cell)
+    fld.setNumber(f2, 'DistMin', 0.0); fld.setNumber(f2, 'DistMax', growth_dist or 4 * max_cell)
+    bg = f2
+    if gap_width and gap_cell:
+        # narrow slots between conductors (width < gap_width): finer cells along the facing copper edges
+        r = gap_width / 2
+        slots = metal.buffer(r, join_style=2).buffer(-r, join_style=2).difference(metal).buffer(0)
+        if not slots.is_empty:
+            pts = []
+            for g in (list(metal.geoms) if metal.geom_type == 'MultiPolygon' else [metal]):
+                for ring in [g.exterior] + list(g.interiors):
+                    L = ring.length; n = int(np.ceil(L / (gap_cell / 2)))
+                    for s_ in np.linspace(0, L, n, endpoint=False):
+                        p = ring.interpolate(s_)
+                        if slots.distance(p) < 1e-7: pts.append((p.x, p.y))
+            if pts:
+                pid = [occ.addPoint(x, y, 0) for x, y in pts]; occ.synchronize()
+                f3 = fld.add('Distance'); fld.setNumbers(f3, 'PointsList', pid)
+                f4 = fld.add('Threshold'); fld.setNumber(f4, 'InField', f3)
+                fld.setNumber(f4, 'SizeMin', gap_cell); fld.setNumber(f4, 'SizeMax', max_cell)
+                fld.setNumber(f4, 'DistMin', gap_cell); fld.setNumber(f4, 'DistMax', gap_growth or 4 * max_cell)
+                f5 = fld.add('Min'); fld.setNumbers(f5, 'FieldsList', [f2, f4]); bg = f5
+    fld.setAsBackgroundMesh(bg)
+    gmsh.option.setNumber('Mesh.MeshSizeExtendFromBoundary', 0)
+    gmsh.option.setNumber('Mesh.MeshSizeFromPoints', 0)
+    gmsh.option.setNumber('Mesh.MeshSizeFromCurvature', 0)
+    gmsh.option.setNumber('Mesh.Algorithm', 6)
+    gmsh.model.mesh.generate(2)
+    tags, xyz, _ = gmsh.model.mesh.getNodes()
+    nodes = xyz.reshape(-1, 3)[:, :2]
+    idx = {t: i for i, t in enumerate(tags)}
+    tris = []
+    for s in gmsh.model.getEntities(2):
+        et, _, en = gmsh.model.mesh.getElements(2, s[1])
+        for typ, conn in zip(et, en):
+            if typ == 2: tris.append(np.vectorize(idx.get)(conn.reshape(-1, 3)))
+    tris = np.vstack(tris)
+    gmsh.finalize()
+    # drop unused nodes
+    used = np.unique(tris); remap = -np.ones(len(nodes), int); remap[used] = np.arange(len(used))
+    return Mesh(nodes[used], remap[tris], gaps, allm)
+
+
+class Mesh:
+    def __init__(self, nodes, tris, gaps, outline):
+        self.nodes, self.tris, self.gaps, self.outline = nodes, tris, gaps, outline
+        P = nodes[tris]
+        e1 = P[:, 1] - P[:, 0]; e2 = P[:, 2] - P[:, 0]
+        cr = e1[:, 0] * e2[:, 1] - e1[:, 1] * e2[:, 0]
+        flip = cr < 0; tris[flip] = tris[flip][:, [0, 2, 1]]
+        P = nodes[tris]
+        self.area = 0.5 * np.abs(cr)
+        self.cent = P.mean(1)
+        self.diam = np.max([np.linalg.norm(P[:, i] - P[:, (i + 1) % 3], axis=1) for i in range(3)], axis=0)
+        # edges: edge opposite local vertex i = (i+1, i+2)
+        ed = {}
+        for t in range(len(tris)):
+            for i in range(3):
+                a, b = tris[t, (i + 1) % 3], tris[t, (i + 2) % 3]
+                ed.setdefault((min(a, b), max(a, b)), []).append((t, i))
+        E = [(k, v) for k, v in ed.items() if len(v) == 2]
+        self.Ne = len(E)
+        self.edge_nodes = np.array([k for k, _ in E])
+        self.tp = np.array([v[0][0] for _, v in E]); self.ip = np.array([v[0][1] for _, v in E])
+        self.tm = np.array([v[1][0] for _, v in E]); self.im = np.array([v[1][1] for _, v in E])
+        self.elen = np.linalg.norm(nodes[self.edge_nodes[:, 0]] - nodes[self.edge_nodes[:, 1]], axis=1)
+        # per triangle: edge index and sign for each local vertex (-1 if boundary)
+        self.tedge = -np.ones((len(tris), 3), int); self.tsign = np.zeros((len(tris), 3))
+        self.tedge[self.tp, self.ip] = np.arange(self.Ne); self.tsign[self.tp, self.ip] = 1
+        self.tedge[self.tm, self.im] = np.arange(self.Ne); self.tsign[self.tm, self.im] = -1
+        # unit normal across edge from T+ to T-
+        v = nodes[self.edge_nodes[:, 1]] - nodes[self.edge_nodes[:, 0]]
+        n = np.stack([v[:, 1], -v[:, 0]], 1) / self.elen[:, None]
+        s = np.sign(np.sum(n * (self.cent[self.tm] - self.cent[self.tp]), 1)); self.enorm = n * s[:, None]
+
+    def gap_edges(self, k, tol=1e-9):
+        a, b = map(np.asarray, self.gaps[k]); u = (b - a) / np.linalg.norm(b - a)
+        P = self.nodes[self.edge_nodes]
+        def online(p):
+            q = p - a; along = q @ u; perp = np.abs(q[:, 0] * u[1] - q[:, 1] * u[0])
+            return (perp < tol + 1e-6 * np.linalg.norm(b - a)) & (along > -tol) & (along < np.linalg.norm(b - a) + tol)
+        return np.where(online(P[:, 0]) & online(P[:, 1]))[0]
+
+    def current_density(self, coef, pts):
+        """J at points (M,2) from RWG coefficients (Ne,) or (Ne,K); returns (M,2[,K])."""
+        P = self.nodes[self.tris]
+        out = np.zeros((len(pts), 2) + coef.shape[1:], complex)
+        # locate triangles (vectorised barycentric)
+        for j, r in enumerate(pts):
+            d = P - r
+            c0 = d[:, 1, 0] * d[:, 2, 1] - d[:, 1, 1] * d[:, 2, 0]
+            c1 = d[:, 2, 0] * d[:, 0, 1] - d[:, 2, 1] * d[:, 0, 0]
+            c2 = d[:, 0, 0] * d[:, 1, 1] - d[:, 0, 1] * d[:, 1, 0]
+            ins = np.where((c0 >= -1e-18) & (c1 >= -1e-18) & (c2 >= -1e-18))[0]
+            if len(ins) == 0: continue
+            t = ins[0]
+            for i in range(3):
+                e = self.tedge[t, i]
+                if e < 0: continue
+                f = self.tsign[t, i] * self.elen[e] / (2 * self.area[t]) * (r - P[t, i])
+                out[j] += f[:, None] * coef[e] if coef.ndim > 1 else f * coef[e]
+        return out

@@ -1,0 +1,32 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "hertzon-mom"
+version = "0.1.0"
+description = "2.5D method-of-moments solver for planar circuits and antennas on layered substrates"
+readme = "README.md"
+license = {text = "GPL-2.0-or-later"}
+requires-python = ">=3.10"
+dependencies = [
+    "numpy>=1.26",
+    "scipy>=1.11",
+    "numba>=0.59",
+    "shapely>=2.0",
+    "gmsh>=4.11,<5",   # gmsh 5 changed defaults that the mesher relies on; pinned below 5 for now
+]
+
+[project.optional-dependencies]
+gpu = ["cupy-cuda12x"]
+plot = ["matplotlib"]
+test = ["pytest"]
+
+[project.scripts]
+hertzon-mom = "hertzon_mom.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["hertzon_mom*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

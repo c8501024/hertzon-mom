@@ -1,0 +1,137 @@
+# hertzon-mom
+
+A 2.5D method-of-moments (MoM) solver for planar circuits and antennas on a grounded dielectric substrate.
+It is meant to fill the gap in [Hertzon](https://github.com/c8501024/hertzon) between circuit simulation
+(analytic models, milliseconds) and 3D FEM (whole structures, minutes). It computes planar layouts such as
+filters, couplers and feed networks with full electromagnetic coupling in seconds.
+
+> **Status: research prototype (0.1).** It covers one metal layer on a grounded slab and lumped edge ports, and it
+> is validated against Hertzon's 3D FEM on three benchmark layouts. It is not yet wired into the Hertzon GUI.
+
+![Hairpin filter, MoM against 3D FEM](docs/img/hairpin_accurate.png)
+
+## What it does
+
+- **Exact layered-medium Green's functions** for a grounded slab with complex permittivity. A closed-form
+  quasi-static image series plus a smooth Sommerfeld remainder, tabulated over distance.
+- **Mixed-potential integral equation with RWG basis functions** on a triangular mesh (gmsh). Analytic potential
+  integrals handle the singular near terms. The frequency-independent part is computed only once.
+- **Losses:** conductor loss through the surface impedance, dielectric loss through the loss tangent.
+- **Ports:** each port is a feed line driven by a delta gap. The line current is fitted to forward and backward
+  waves with a common propagation constant, and the reference plane is moved back to the board edge. S-parameters
+  are renormalised to 50 Ω.
+- **Fast frequency sweep:** ω·Z(ω) is interpolated from 4–5 Chebyshev fills, because it is nearly a polynomial in
+  ω. A reduced-basis method then solves all 201 frequencies in the span of a few full solutions, and a greedy
+  residual check picks where the next full solve is needed. A filter sweep typically needs 6–10 LU factorisations.
+- **Single-precision LU with double-precision refinement,** on the GPU (CuPy) when available, otherwise on the CPU.
+- **Two mesh levels:**
+  - `fast`: the default cells.
+  - `accurate`: extra refinement along copper edges that face a slot narrower than 3 h. This reaches the
+    converged band edges with about a third of the unknowns of a global refinement.
+
+## Installation
+
+```bash
+pip install -e .            # numpy, scipy, numba, shapely, gmsh<5
+pip install -e .[gpu]       # optional: CuPy for the GPU LU (CUDA 12)
+pip install -e .[plot,test]
+```
+
+Stay on gmsh 4.x for now. gmsh 5 changed meshing defaults that have not been checked yet.
+
+## Quick start
+
+```python
+from hertzon_mom import sweep, write_touchstone
+
+f, S, info = sweep("examples/geometry/hairpin.json", eps_r=3.66, tand=0.0037, sigma=5.8e7,
+                   fmin=2.0e9, fmax=2.9e9, mesh_level="accurate")
+write_touchstone("hairpin.s2p", f, S)
+print(info["unknowns"], "unknowns,", info["full_solves"], "full solves")
+```
+
+Command line:
+
+```bash
+hertzon-mom examples/geometry/edge.json --er 3.66 --tand 0.0037 --sigma 5.8e7 \
+            --fmin 2.5e9 --fmax 8e9 --mesh accurate --out edge.s2p
+```
+
+### Geometry format
+
+```json
+{
+  "h": 0.000508,
+  "polys": [ { "type": "Polygon", "coordinates": [[[x, y], ...]] } ],
+  "ports": [ { "name": "1", "ref": [x, y], "axis": "X", "width": 0.00108 } ]
+}
+```
+
+All lengths are in metres, and the polygons are GeoJSON. A port sits on the board edge at `ref`. `axis` is the
+direction of the line, and `width` is the line width. The solver adds a feed line outside the board, and the
+reference plane stays at `ref`. `tools/extract_hertzon.py` converts a planar Hertzon design (`.hzn`) into this
+format.
+
+## Validation against 3D FEM
+
+The benchmark is three layouts from the Hertzon examples. The reference is Hertzon's adaptive 3D FEM with
+the same materials, with the finest reference that fits in memory for the hairpin. Full sweep with 201 points, run
+with `python examples/run_examples.py both` on a 4-core cloud VM (CPU only):
+
+| Layout | Mesh | Unknowns | Full solves | Time | Result | FEM |
+|---|---|---|---|---|---|---|
+| Patch, 0.25 mm FR4 | fast | 2,771 | 10 | 7 s | resonance 2.548 GHz | 2.548 GHz, 95 s |
+| Edge-coupled filter, 0.508 mm | fast | 2,647 | 9 | 6 s | 3-dB band −0.6 % / −0.5 % | 421 s |
+| Edge-coupled filter | accurate | 5,796 | 9 | 25 s | −0.6 % / −0.2 % | |
+| Hairpin filter, 0.508 mm | fast | 2,869 | 6 | 6 s | −0.4 % / −2.3 % | 458 s |
+| Hairpin filter | accurate | 7,876 | 6 | 37 s | −0.4 % / −1.6 % | |
+
+The MoM itself has converged here. A global refinement up to 20,000 unknowns moves the band edges by less than
+0.2 % from the `accurate` result. The remaining difference on the hairpin's upper edge is still open, because
+the FEM reference had not fully converged either and kept moving towards the MoM as its mesh was refined.
+Missing ground loss explains about 0.2 dB less insertion loss on the edge-coupled filter.
+
+Against a direct solve at every frequency, the reduced-basis sweep agrees to better than 1e-3 in S
+(`tests/test_sweep.py`).
+
+### GPU
+
+On a Threadripper PRO 5965WX (24 cores) with an RTX 2080 Ti:
+
+| Unknowns | CPU | GPU |
+|---|---|---|
+| 13,659 (hairpin, fine mesh, whole sweep) | 70 s | 38 s |
+| 12,094 (edge filter, fine mesh, whole sweep) | 107 s | 41 s |
+| 15,000 (single dense solve, CPU complex128 vs GPU complex64 + refinement) | 13.5 s | 1.7 s |
+
+Below about 5,000 unknowns the GPU gains little, because filling the matrix dominates.
+
+## Limitations
+
+- One metal layer on a grounded slab. Multilayer stacks and vias are not implemented yet.
+- The substrate and the ground plane are laterally infinite. Antennas at the board edge and finite ground planes
+  are therefore outside the model.
+- Enclosures and dielectric bodies outside the layer stack cannot be modelled. Use 3D FEM for those.
+- Ports are lumped edge ports with a fixed 50 Ω renormalisation via the closed-form line impedance.
+- Memory grows with N². Five interpolation matrices are kept in RAM, so 13,000 unknowns need about 20 GB.
+
+## Layout
+
+```
+hertzon_mom/
+  greens.py     grounded-slab Green's functions (image series + Sommerfeld remainder)
+  integrals.py  analytic triangle potentials, numba matrix fill, near-pair precomputation
+  mesh.py       gmsh triangulation, feed lines, delta gaps, slot refinement, RWG bookkeeping
+  solver.py     Model, port wave fit, reduced-basis sweep, GPU/CPU LU
+  io.py         geometry loader, Touchstone writer, one-call sweep
+  cli.py        command line
+examples/       geometries, FEM reference data, run_examples.py
+tools/          extract_hertzon.py (Hertzon .hzn -> geometry JSON)
+tests/          pytest
+```
+
+Run the tests with `pytest`. They take about 20 s.
+
+## License
+
+GPL-2.0-or-later, like Hertzon. See [LICENSE](LICENSE).
