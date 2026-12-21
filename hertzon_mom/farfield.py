@@ -19,8 +19,9 @@ from .integrals import Q7, W7
 C0 = 1 / np.sqrt(MU0 * EPS0); ETA0 = np.sqrt(MU0 / EPS0)
 
 
-def _current_samples(model, X):
-    """Quadrature points (M,2), weights (M,) and current density (M,2) of the RWG solution X (Ne,) on the board."""
+def _current_samples(model, X, layer=0):
+    """Quadrature points (M,2), weights (M,) and current density (M,2) of the RWG solution X (Ne,) on the board
+    of metal layer ``layer``."""
     m = model.mesh; P = m.nodes[m.tris]                                   # (Nt,3,2)
     pts = np.einsum('qk,tkd->tqd', Q7, P)                                 # (Nt,7,2)
     J = np.zeros(pts.shape, complex)
@@ -30,14 +31,32 @@ def _current_samples(model, X):
         J += c[:, None, None] * (pts - P[:, None, i, :])
     w = (W7[None, :] * m.area[:, None])
     pts = pts.reshape(-1, 2); J = J.reshape(-1, 2); w = w.reshape(-1)
-    on = contains_xy(model.board.buffer(1e-9), pts[:, 0], pts[:, 1])
+    on = contains_xy(model.board_layers[layer].buffer(1e-9), pts[:, 0], pts[:, 1]) & np.repeat(m.lay == layer, 7)
     return pts[on], w[on], J[on]
 
 
 def far_field(model, f, X, theta, phi):
     """E_theta, E_phi times r*e^{j k0 r} on the grid theta (rad, 0..pi/2) x phi (rad). Shapes (len(theta), len(phi))."""
-    pts, w, J = _current_samples(model, X)
-    return far_field_from_currents(pts, w, J, f, model.er, model.tand, model.h, theta, phi)
+    if model.legacy:
+        pts, w, J = _current_samples(model, X)
+        return far_field_from_currents(pts, w, J, f, model.er, model.tand, model.h, theta, phi)
+    st = model.stack; k0 = 2 * np.pi * f / C0; w_ = 2 * np.pi * f
+    T, Fp = np.meshgrid(theta, phi, indexing='ij')
+    st_, ct = np.sin(T).ravel(), np.cos(T).ravel(); cp, sp = np.cos(Fp).ravel(), np.sin(Fp).ravel()
+    kx, ky = k0 * st_ * cp, k0 * st_ * sp
+    Eth = np.zeros(kx.shape, complex); Eph = np.zeros(kx.shape, complex)
+    for li, s_if in enumerate(model.layer_if):
+        pts, w, J = _current_samples(model, X, li)
+        if not len(w):
+            continue
+        ph = np.exp(1j * (np.outer(kx, pts[:, 0]) + np.outer(ky, pts[:, 1])))
+        Jx = ph @ (w * J[:, 0]); Jy = ph @ (w * J[:, 1])
+        Ju = Jx * cp + Jy * sp; Jv = -Jx * sp + Jy * cp
+        with np.errstate(divide='ignore', invalid='ignore'):
+            vh, ve = st.tl_voltages(k0 * st_ + 0j, k0, st.N, s_if)
+        Ztm = np.nan_to_num(ve / (1j * w_ * EPS0)); Zte = np.nan_to_num(1j * w_ * MU0 * vh)
+        Eth += 1j * k0 / (2 * np.pi) * (-Ztm * Ju); Eph += 1j * k0 * ct / (2 * np.pi) * (-Zte * Jv)
+    return Eth.reshape(T.shape), Eph.reshape(T.shape)
 
 
 def far_field_from_currents(pts, w, J, f, eps_r, tand, h, theta, phi):

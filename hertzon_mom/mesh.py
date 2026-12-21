@@ -16,7 +16,7 @@ def port_frame(port, metal):
 
 
 def build(polys, ports, feed_len, gap_from_end, edge_cell, max_cell, growth_dist=None, structured_feeds=True, n_across=None, feed_cell=None,
-          gap_width=None, gap_cell=None, gap_growth=None, vias=None):
+          gap_width=None, gap_cell=None, gap_growth=None, vias=None, attach=True):
     metal = unary_union([shape(p) if not isinstance(p, (Polygon, MultiPolygon)) else p for p in polys])
     via_polys = [via_polygon(v) for v in (vias or [])]
     if via_polys:
@@ -55,11 +55,17 @@ def build(polys, ports, feed_len, gap_from_end, edge_cell, max_cell, growth_dist
     occ.fragment([(2, s) for s in surfs], [(1, l) for l in glines])
     occ.removeAllDuplicates()
     occ.synchronize()
+    if via_polys:
+        # one segment per via-wall facet, so the facets are identical on every layer the via touches
+        vb = unary_union([vp.exterior for vp in via_polys])
+        for _, c in gmsh.model.getEntities(1):
+            x, y, _ = occ.getCenterOfMass(1, c)
+            if vb.distance(Point(x, y)) < 1e-9:
+                gmsh.model.mesh.setTransfiniteCurve(c, 2)
     fsurf = []
     if structured_feeds:
         for dim, tag in gmsh.model.getEntities(2):
             cx, cy, _ = occ.getCenterOfMass(2, tag)
-            from shapely.geometry import Point
             if any(fb.buffer(-1e-9).contains(Point(cx, cy)) for fb in feeds):
                 fsurf.append(tag)
         na = n_across or 3
@@ -134,8 +140,19 @@ def build(polys, ports, feed_len, gap_from_end, edge_cell, max_cell, growth_dist
     # drop unused nodes
     used = np.unique(tris); remap = -np.ones(len(nodes), int); remap[used] = np.arange(len(used))
     msh = Mesh(nodes[used], remap[tris], gaps, allm)
-    if via_polys: msh.attach_vias(via_polys)
+    if via_polys and attach: msh.attach_vias([(vp, 0, -1) for vp in via_polys])
     return msh
+
+
+def merge(meshes):
+    """One mesh from per-layer meshes (no shared nodes); lay[t] is the index of the layer mesh of triangle t."""
+    nodes, tris, gaps, lay, off = [], [], [], [], 0
+    for i, m in enumerate(meshes):
+        nodes.append(m.nodes); tris.append(m.tris + off); gaps += list(m.gaps); lay.append(np.full(len(m.tris), i))
+        off += len(m.nodes)
+    out = Mesh(np.vstack(nodes), np.vstack(tris), gaps, unary_union([m.outline for m in meshes]))
+    out.lay = np.concatenate(lay).astype(np.int64)
+    return out
 
 
 def via_polygon(v):
@@ -165,6 +182,7 @@ class Mesh:
         E = [(k, v) for k, v in ed.items() if len(v) == 2]
         self.Ne = len(E)
         self.via_edges = np.zeros(0, int); self.via_of_edge = np.zeros(0, int)
+        self.lay = np.zeros(len(tris), np.int64)
         self.edge_nodes = np.array([k for k, _ in E])
         self.tp = np.array([v[0][0] for _, v in E]); self.ip = np.array([v[0][1] for _, v in E])
         self.tm = np.array([v[1][0] for _, v in E]); self.im = np.array([v[1][1] for _, v in E])
@@ -178,43 +196,66 @@ class Mesh:
         n = np.stack([v[:, 1], -v[:, 0]], 1) / self.elen[:, None]
         s = np.sign(np.sum(n * (self.cent[self.tm] - self.cent[self.tp]), 1)); self.enorm = n * s[:, None]
 
-    def attach_vias(self, via_polys, tol=1e-9):
-        """Add one basis per wall facet: half-RWG on the metal triangle, flowing out through the hole edge and
-        continuing as a uniform vertical strip current down to the ground plane."""
-        from shapely.geometry import LineString
-        walls = []   # (triangle, local vertex, node a, node b, via index)
-        for t in range(len(self.tris)):
-            for i in range(3):
-                if self.tedge[t, i] >= 0: continue
-                a, b = self.tris[t, (i + 1) % 3], self.tris[t, (i + 2) % 3]
-                mid = 0.5 * (self.nodes[a] + self.nodes[b])
-                for k, vp in enumerate(via_polys):
+    def attach_vias(self, vias, tol=1e-9):
+        """One basis per via-wall facet. vias: list of (polygon, top layer, bottom layer or -1 for the ground plane).
+
+        To ground: half-RWG on the copper triangle, flowing out through the hole edge and continuing as a uniform
+        vertical strip current down to the ground plane. Between layers: half-RWG out of the upper copper, vertical
+        strip, half-RWG back into the lower copper (a full RWG whose two halves sit on different layers).
+        """
+        def facets(vp, layer):
+            out = {}
+            for t in np.where(self.lay == layer)[0]:
+                for i in range(3):
+                    if self.tedge[t, i] >= 0: continue
+                    a, b = self.tris[t, (i + 1) % 3], self.tris[t, (i + 2) % 3]
+                    mid = 0.5 * (self.nodes[a] + self.nodes[b])
                     if vp.exterior.distance(Point(*mid)) < 1e-7 * vp.length + tol:
-                        walls.append((t, i, a, b, k)); break
+                        out[(round(mid[0] / 1e-9), round(mid[1] / 1e-9))] = (t, i, a, b)
+            return out
+        walls = []   # (t+, i+, a, b, t-, i-, via index)
+        for k, (vp, top, bot) in enumerate(vias):
+            ft = facets(vp, top)
+            if not ft:
+                raise ValueError(f'via {k} does not touch copper on its upper layer')
+            if bot < 0:
+                walls += [(t, i, a, b, -1, -1, k) for (t, i, a, b) in ft.values()]
+                continue
+            fb = facets(vp, bot)
+            if set(ft) != set(fb):
+                raise ValueError(f'via {k}: wall facets differ between its two layers (is there copper on both?)')
+            walls += [(t, i, a, b, fb[key][0], fb[key][1], k) for key, (t, i, a, b) in ft.items()]
         n0 = self.Ne; nw = len(walls)
         self.Ne += nw
-        self.edge_nodes = np.vstack([self.edge_nodes, np.array([[a, b] for _, _, a, b, _ in walls]).reshape(-1, 2)])
+        self.edge_nodes = np.vstack([self.edge_nodes, np.array([[w[2], w[3]] for w in walls]).reshape(-1, 2)])
         L = np.linalg.norm(self.nodes[self.edge_nodes[n0:, 0]] - self.nodes[self.edge_nodes[n0:, 1]], axis=1)
         self.elen = np.concatenate([self.elen, L])
         self.tp = np.concatenate([self.tp, [w[0] for w in walls]]).astype(int)
         self.ip = np.concatenate([self.ip, [w[1] for w in walls]]).astype(int)
-        self.tm = np.concatenate([self.tm, -np.ones(nw, int)]); self.im = np.concatenate([self.im, -np.ones(nw, int)])
+        self.tm = np.concatenate([self.tm, [w[4] for w in walls]]).astype(int)
+        self.im = np.concatenate([self.im, [w[5] for w in walls]]).astype(int)
         self.enorm = np.vstack([self.enorm, np.zeros((nw, 2))])
-        for k, (t, i, a, b, _) in enumerate(walls):
-            self.tedge[t, i] = n0 + k; self.tsign[t, i] = 1.0
-        self.via_edges = np.arange(n0, n0 + nw); self.via_of_edge = np.array([w[4] for w in walls], int)
+        for k, w in enumerate(walls):
+            self.tedge[w[0], w[1]] = n0 + k; self.tsign[w[0], w[1]] = 1.0
+            if w[4] >= 0:
+                self.tedge[w[4], w[5]] = n0 + k; self.tsign[w[4], w[5]] = -1.0
+        self.via_edges = np.arange(n0, n0 + nw); self.via_of_edge = np.array([w[6] for w in walls], int)
 
-    def gap_edges(self, k, tol=1e-9):
+    def gap_edges(self, k, tol=1e-9, layer=None):
         a, b = map(np.asarray, self.gaps[k]); u = (b - a) / np.linalg.norm(b - a)
         P = self.nodes[self.edge_nodes]
         def online(p):
             q = p - a; along = q @ u; perp = np.abs(q[:, 0] * u[1] - q[:, 1] * u[0])
             return (perp < tol + 1e-6 * np.linalg.norm(b - a)) & (along > -tol) & (along < np.linalg.norm(b - a) + tol)
-        return np.where(online(P[:, 0]) & online(P[:, 1]))[0]
+        ok = online(P[:, 0]) & online(P[:, 1])
+        if layer is not None:
+            ok &= self.lay[self.tp] == layer
+        return np.where(ok)[0]
 
-    def current_density(self, coef, pts):
-        """J at points (M,2) from RWG coefficients (Ne,) or (Ne,K); returns (M,2[,K])."""
-        P = self.nodes[self.tris]
+    def current_density(self, coef, pts, layer=0):
+        """J at points (M,2) on metal layer ``layer`` from RWG coefficients (Ne,) or (Ne,K); returns (M,2[,K])."""
+        on = np.where(self.lay == layer)[0]
+        P = self.nodes[self.tris[on]]
         out = np.zeros((len(pts), 2) + coef.shape[1:], complex)
         # locate triangles (vectorised barycentric)
         for j, r in enumerate(pts):
@@ -224,10 +265,10 @@ class Mesh:
             c2 = d[:, 0, 0] * d[:, 1, 1] - d[:, 0, 1] * d[:, 1, 0]
             ins = np.where((c0 >= -1e-18) & (c1 >= -1e-18) & (c2 >= -1e-18))[0]
             if len(ins) == 0: continue
-            t = ins[0]
+            t = on[ins[0]]; Pt = self.nodes[self.tris[t]]
             for i in range(3):
                 e = self.tedge[t, i]
                 if e < 0: continue
-                f = self.tsign[t, i] * self.elen[e] / (2 * self.area[t]) * (r - P[t, i])
+                f = self.tsign[t, i] * self.elen[e] / (2 * self.area[t]) * (r - Pt[i])
                 out[j] += f[:, None] * coef[e] if coef.ndim > 1 else f * coef[e]
         return out

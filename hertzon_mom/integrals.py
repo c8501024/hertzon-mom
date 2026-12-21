@@ -54,92 +54,6 @@ def interp(tab_re, tab_im, lr0, dlr, n, r, v0re, v0im):
     return complex(tab_re[i] * (1 - f) + tab_re[i + 1] * f, tab_im[i] * (1 - f) + tab_im[i + 1] * f)
 
 
-@nb.njit(parallel=True, cache=True)
-def fill(P, area, cent, diam, tedge, tsign, elen, Ne, q7, w7, q3, w3,
-         a_d, a_c, q_d, q_c, lr0, dlr, ntab, rA_re, rA_im, rq_re, rq_im, tA_re, tA_im, tq_re, tq_im,
-         r0A, r0q, omega, near_fac):
-    Nt = P.shape[0]
-    Zp = np.zeros((Ne, Ne), np.complex128); Zm = np.zeros((Ne, Ne), np.complex128)
-    jw = 1j * omega
-    for p in nb.prange(Nt):
-        rk7 = np.zeros((7, 2)); rk3 = np.zeros((3, 2))
-        for k in range(7):
-            rk7[k, 0] = q7[k, 0] * P[p, 0, 0] + q7[k, 1] * P[p, 1, 0] + q7[k, 2] * P[p, 2, 0]
-            rk7[k, 1] = q7[k, 0] * P[p, 0, 1] + q7[k, 1] * P[p, 1, 1] + q7[k, 2] * P[p, 2, 1]
-        for k in range(3):
-            rk3[k, 0] = q3[k, 0] * P[p, 0, 0] + q3[k, 1] * P[p, 1, 0] + q3[k, 2] * P[p, 2, 0]
-            rk3[k, 1] = q3[k, 0] * P[p, 0, 1] + q3[k, 1] * P[p, 1, 1] + q3[k, 2] * P[p, 2, 1]
-        PA = np.zeros((3, 3), np.complex128)
-        rl7 = np.zeros((7, 2)); rl3 = np.zeros((3, 2))
-        for q in range(Nt):
-            dc = np.sqrt((cent[p, 0] - cent[q, 0]) ** 2 + (cent[p, 1] - cent[q, 1]) ** 2)
-            s = max(diam[p], diam[q])
-            for i in range(3):
-                for j in range(3):
-                    PA[i, j] = 0.0
-            PQ = 0.0 + 0.0j
-            if dc > near_fac * s:
-                for l in range(3):
-                    rl3[l, 0] = q3[l, 0] * P[q, 0, 0] + q3[l, 1] * P[q, 1, 0] + q3[l, 2] * P[q, 2, 0]
-                    rl3[l, 1] = q3[l, 0] * P[q, 0, 1] + q3[l, 1] * P[q, 1, 1] + q3[l, 2] * P[q, 2, 1]
-                for k in range(3):
-                    for l in range(3):
-                        r = np.sqrt((rk3[k, 0] - rl3[l, 0]) ** 2 + (rk3[k, 1] - rl3[l, 1]) ** 2)
-                        ww = w3[k] * w3[l] * area[p] * area[q]
-                        gA = interp(tA_re, tA_im, lr0, dlr, ntab, r, 0.0, 0.0)
-                        gq = interp(tq_re, tq_im, lr0, dlr, ntab, r, 0.0, 0.0)
-                        PQ += ww * gq
-                        for i in range(3):
-                            ax = rk3[k, 0] - P[p, i, 0]; ay = rk3[k, 1] - P[p, i, 1]
-                            for j in range(3):
-                                bx = rl3[l, 0] - P[q, j, 0]; by = rl3[l, 1] - P[q, j, 1]
-                                PA[i, j] += ww * gA * (ax * bx + ay * by)
-            else:
-                for l in range(7):
-                    rl7[l, 0] = q7[l, 0] * P[q, 0, 0] + q7[l, 1] * P[q, 1, 0] + q7[l, 2] * P[q, 2, 0]
-                    rl7[l, 1] = q7[l, 0] * P[q, 0, 1] + q7[l, 1] * P[q, 1, 1] + q7[l, 2] * P[q, 2, 1]
-                for k in range(7):
-                    x0 = rk7[k, 0]; y0 = rk7[k, 1]
-                    I0A = 0.0 + 0.0j; IxA = 0.0 + 0.0j; IyA = 0.0 + 0.0j; I0q = 0.0 + 0.0j
-                    for m in range(a_d.shape[0]):
-                        I0, Ix, Iy = tri_pot(P[q], x0, y0, a_d[m])
-                        I0A += a_c[m] * I0; IxA += a_c[m] * (Ix + x0 * I0); IyA += a_c[m] * (Iy + y0 * I0)
-                    for m in range(q_d.shape[0]):
-                        I0, Ix, Iy = tri_pot(P[q], x0, y0, q_d[m])
-                        I0q += q_c[m] * I0
-                    for l in range(7):
-                        r = np.sqrt((x0 - rl7[l, 0]) ** 2 + (y0 - rl7[l, 1]) ** 2)
-                        ww = w7[l] * area[q]
-                        gA = interp(rA_re, rA_im, lr0, dlr, ntab, r, r0A.real, r0A.imag)
-                        gq = interp(rq_re, rq_im, lr0, dlr, ntab, r, r0q.real, r0q.imag)
-                        I0A += ww * gA; IxA += ww * gA * rl7[l, 0]; IyA += ww * gA * rl7[l, 1]
-                        I0q += ww * gq
-                    wk = w7[k] * area[p]
-                    PQ += wk * I0q
-                    for i in range(3):
-                        ax = x0 - P[p, i, 0]; ay = y0 - P[p, i, 1]
-                        for j in range(3):
-                            PA[i, j] += wk * (ax * (IxA - P[q, j, 0] * I0A) + ay * (IyA - P[q, j, 1] * I0A))
-            for i in range(3):
-                mm = tedge[p, i]
-                if mm < 0:
-                    continue
-                sm = tsign[p, i]
-                for j in range(3):
-                    nn = tedge[q, j]
-                    if nn < 0:
-                        continue
-                    sn = tsign[q, j]
-                    fac = sm * sn * elen[mm] * elen[nn] / (area[p] * area[q])
-                    val = jw * fac / 4 * PA[i, j] + fac * PQ / jw
-                    if sm > 0:
-                        Zp[mm, nn] += val
-                    else:
-                        Zm[mm, nn] += val
-    Zp += Zm
-    return Zp
-
-
 def gram(mesh):
     """G_mn = int f_m . f_n dS (for surface impedance)."""
     Ne = mesh.Ne; G = np.zeros((Ne, Ne))
@@ -157,36 +71,41 @@ def gram(mesh):
 
 
 @nb.njit(parallel=True, cache=True)
-def near_qs(P, area, cent, diam, q7, w7, a_d, a_c, q_d, q_c, near_fac, ptr, qidx):
-    """Frequency-independent quasi-static near-pair integrals (analytic inner, 7-pt outer). CSR by obs triangle."""
+def near_qs(P, area, cent, diam, q7, w7, lay, pid, a_d, a_c, q_n, q_d, q_c, near_fac, ptr, qidx):
+    """Frequency-independent quasi-static near-pair integrals (analytic inner, 7-pt outer). CSR by obs triangle.
+
+    lay (Nt,) metal layer of each triangle, pid[la, lb] the layer-pair index into a_d/a_c (npair, 2) and the
+    image lists q_d/q_c (npair, M) with q_n[pair] valid entries.
+    """
     Nt = P.shape[0]; npairs = qidx.shape[0]
     PAo = np.zeros((npairs, 3, 3), np.complex128); PQo = np.zeros(npairs, np.complex128)
     for p in nb.prange(Nt):
         for c in range(ptr[p], ptr[p + 1]):
-            q = qidx[c]
+            q = qidx[c]; pr = pid[lay[p], lay[q]]
             for k in range(7):
                 x0 = q7[k, 0] * P[p, 0, 0] + q7[k, 1] * P[p, 1, 0] + q7[k, 2] * P[p, 2, 0]
                 y0 = q7[k, 0] * P[p, 0, 1] + q7[k, 1] * P[p, 1, 1] + q7[k, 2] * P[p, 2, 1]
                 I0A = 0.0 + 0.0j; IxA = 0.0 + 0.0j; IyA = 0.0 + 0.0j; I0q = 0.0 + 0.0j
-                for m in range(a_d.shape[0]):
-                    I0, Ix, Iy = tri_pot(P[q], x0, y0, a_d[m])
-                    I0A += a_c[m] * I0; IxA += a_c[m] * (Ix + x0 * I0); IyA += a_c[m] * (Iy + y0 * I0)
+                for m in range(a_d.shape[1]):
+                    I0, Ix, Iy = tri_pot(P[q], x0, y0, a_d[pr, m])
+                    I0A += a_c[pr, m] * I0; IxA += a_c[pr, m] * (Ix + x0 * I0); IyA += a_c[pr, m] * (Iy + y0 * I0)
                 # distant images: the 1/R kernel is smooth over the source triangle -> 6-point rule
-                for m in range(q_d.shape[0]):
-                    if q_d[m] > 2.0 * diam[q]:
+                for m in range(q_n[pr]):
+                    dm = q_d[pr, m]; cm = q_c[pr, m]
+                    if dm > 2.0 * diam[q]:
                         dx = x0 - cent[q, 0]; dy = y0 - cent[q, 1]
-                        if q_d[m] > 8.0 * diam[q]:
-                            I0q += q_c[m] * area[q] / np.sqrt(dx * dx + dy * dy + q_d[m] * q_d[m])
+                        if dm > 8.0 * diam[q]:
+                            I0q += cm * area[q] / np.sqrt(dx * dx + dy * dy + dm * dm)
                         else:
                             acc = 0.0
                             for kk in range(7):
                                 xs = q7[kk, 0] * P[q, 0, 0] + q7[kk, 1] * P[q, 1, 0] + q7[kk, 2] * P[q, 2, 0]
                                 ys = q7[kk, 0] * P[q, 0, 1] + q7[kk, 1] * P[q, 1, 1] + q7[kk, 2] * P[q, 2, 1]
-                                acc += w7[kk] / np.sqrt((x0 - xs) ** 2 + (y0 - ys) ** 2 + q_d[m] * q_d[m])
-                            I0q += q_c[m] * area[q] * acc
+                                acc += w7[kk] / np.sqrt((x0 - xs) ** 2 + (y0 - ys) ** 2 + dm * dm)
+                            I0q += cm * area[q] * acc
                     else:
-                        I0, Ix, Iy = tri_pot(P[q], x0, y0, q_d[m])
-                        I0q += q_c[m] * I0
+                        I0, Ix, Iy = tri_pot(P[q], x0, y0, dm)
+                        I0q += cm * I0
                 wk = w7[k] * area[p]
                 PQo[c] += wk * I0q
                 for i in range(3):
@@ -197,8 +116,10 @@ def near_qs(P, area, cent, diam, q7, w7, a_d, a_c, q_d, q_c, near_fac, ptr, qidx
 
 
 @nb.njit(parallel=True, cache=True)
-def fill_f(P, area, cent, diam, tedge, tsign, elen, Ne, q7, w7, q3, w3, ptr, qidx, PAn, PQn,
+def fill_f(P, area, cent, diam, tedge, tsign, elen, Ne, q7, w7, q3, w3, ptr, qidx, PAn, PQn, lay, pid,
            lr0, dlr, ntab, rA_re, rA_im, rq_re, rq_im, tA_re, tA_im, tq_re, tq_im, r0A, r0q, omega, far_fac):
+    """Z(f) from the precomputed near terms plus the tabulated remainder/total Green's functions per layer pair
+    (tables of shape (npair, ntab), r0A/r0q (npair,) the remainder at rho = 0)."""
     Nt = P.shape[0]
     Zp = np.zeros((Ne, Ne), np.complex128); Zm = np.zeros((Ne, Ne), np.complex128)
     jw = 1j * omega
@@ -213,6 +134,7 @@ def fill_f(P, area, cent, diam, tedge, tsign, elen, Ne, q7, w7, q3, w3, ptr, qid
         PA = np.zeros((3, 3), np.complex128)
         c = ptr[p]
         for q in range(Nt):
+            pr = pid[lay[p], lay[q]]
             for i in range(3):
                 for j in range(3):
                     PA[i, j] = 0.0
@@ -232,8 +154,8 @@ def fill_f(P, area, cent, diam, tedge, tsign, elen, Ne, q7, w7, q3, w3, ptr, qid
                     for l in range(7):
                         r = np.sqrt((x0 - rl7[l, 0]) ** 2 + (y0 - rl7[l, 1]) ** 2)
                         ww = w7[l] * area[q]
-                        gA = interp(rA_re, rA_im, lr0, dlr, ntab, r, r0A.real, r0A.imag)
-                        gq = interp(rq_re, rq_im, lr0, dlr, ntab, r, r0q.real, r0q.imag)
+                        gA = interp(rA_re[pr], rA_im[pr], lr0, dlr, ntab, r, r0A[pr].real, r0A[pr].imag)
+                        gq = interp(rq_re[pr], rq_im[pr], lr0, dlr, ntab, r, r0q[pr].real, r0q[pr].imag)
                         I0A += ww * gA; IxA += ww * gA * rl7[l, 0]; IyA += ww * gA * rl7[l, 1]; I0q += ww * gq
                     wk = w7[k] * area[p]
                     PQ += wk * I0q
@@ -246,8 +168,8 @@ def fill_f(P, area, cent, diam, tedge, tsign, elen, Ne, q7, w7, q3, w3, ptr, qid
                 s = max(diam[p], diam[q])
                 if dc > far_fac * s:
                     ww = area[p] * area[q]
-                    gA = interp(tA_re, tA_im, lr0, dlr, ntab, dc, 0.0, 0.0)
-                    gq = interp(tq_re, tq_im, lr0, dlr, ntab, dc, 0.0, 0.0)
+                    gA = interp(tA_re[pr], tA_im[pr], lr0, dlr, ntab, dc, 0.0, 0.0)
+                    gq = interp(tq_re[pr], tq_im[pr], lr0, dlr, ntab, dc, 0.0, 0.0)
                     PQ = ww * gq
                     for i in range(3):
                         ax = cent[p, 0] - P[p, i, 0]; ay = cent[p, 1] - P[p, i, 1]
@@ -262,8 +184,8 @@ def fill_f(P, area, cent, diam, tedge, tsign, elen, Ne, q7, w7, q3, w3, ptr, qid
                         for l in range(3):
                             r = np.sqrt((rk3[k, 0] - rl3[l, 0]) ** 2 + (rk3[k, 1] - rl3[l, 1]) ** 2)
                             ww = w3[k] * w3[l] * area[p] * area[q]
-                            gA = interp(tA_re, tA_im, lr0, dlr, ntab, r, 0.0, 0.0)
-                            gq = interp(tq_re, tq_im, lr0, dlr, ntab, r, 0.0, 0.0)
+                            gA = interp(tA_re[pr], tA_im[pr], lr0, dlr, ntab, r, 0.0, 0.0)
+                            gq = interp(tq_re[pr], tq_im[pr], lr0, dlr, ntab, r, 0.0, 0.0)
                             PQ += ww * gq
                             for i in range(3):
                                 ax = rk3[k, 0] - P[p, i, 0]; ay = rk3[k, 1] - P[p, i, 1]

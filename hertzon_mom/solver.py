@@ -3,7 +3,8 @@ import json, time
 import numpy as np
 import scipy.linalg as sla
 from shapely.geometry import shape
-from .greens import SlabGreens, MU0, EPS0
+from .greens import SlabGreens, MU0, EPS0, C0
+from .stack import Stack, LayeredGreens
 from . import mesh as M
 from . import integrals as F
 
@@ -19,39 +20,88 @@ def zc_hj(w, h, er):
     return z01 / np.sqrt(ee), ee
 
 
-def via_wall_inductance(mesh, h, ngauss=4):
-    """Partial inductance between the vertical via-wall strips (uniform current density 1 A/m down to ground).
+def z_air(w, h):
+    """Hammerstad-Jensen impedance of a zero-thickness strip of width w at height h over ground, in air."""
+    u = w / h
+    fu = 6 + (2 * np.pi - 6) * np.exp(-(30.666 / u)**0.7528)
+    return 60 * np.log(fu / u + np.sqrt(1 + (2 / u)**2))
 
-    Vector potential of vertical currents above a ground plane: the source plus its image (same direction).
-    The substrate does not change mu, and the vertical currents carry no charge, so this is their only term.
+
+def _vseg(rho, a1, b1, a2, b2):
+    """int_{a1}^{b1} int_{a2}^{b2} dz dz' / sqrt(rho^2 + (z - z')^2) for parallel vertical segments."""
+    def P(u):
+        return u * np.arcsinh(u / rho) - np.sqrt(u * u + rho * rho)
+    return P(b1 - a2) + P(a1 - b2) - P(b1 - b2) - P(a1 - a2)
+
+
+def via_wall_inductance(mesh, zr, ngauss=4):
+    """Partial inductance between the vertical via-wall strips (uniform current density 1 A/m along each strip).
+
+    zr (nv, 2): bottom and top height of each strip (a scalar h means 0..h for all). Vertical currents above a ground plane: the source plus its
+    image (same direction, mirrored in z). The dielectrics do not change mu, and a uniform vertical current carries
+    no charge along its length, so this is its only term; the coupling to horizontal currents is neglected.
     """
     ve = mesh.via_edges; a = mesh.nodes[mesh.edge_nodes[ve, 0]]; b = mesh.nodes[mesh.edge_nodes[ve, 1]]
     ell = np.linalg.norm(b - a, axis=1)
+    if np.isscalar(zr):
+        zr = np.tile([0.0, zr], (len(ve), 1))
     xg, wg = np.polynomial.legendre.leggauss(ngauss); t = (xg + 1) / 2; wg = wg / 2
     pts = a[:, None, :] + t[None, :, None] * (b - a)[:, None, :]          # (nv, ng, 2)
     wts = wg[None, :] * ell[:, None]
     d = pts[:, None, :, None, :] - pts[None, :, None, :, :]                 # (nv, nv, ng, ng, 2)
     rho = np.sqrt(np.sum(d ** 2, -1) + (ell[:, None, None, None] * ell[None, :, None, None]) / 16)
-    s1 = np.sqrt(rho ** 2 + h ** 2); s2 = np.sqrt(rho ** 2 + 4 * h ** 2)
-    K = 2 * (h * np.arcsinh(h / rho) - s1 + rho) \
-        + (s1 - rho) + 2 * h * (np.arcsinh(2 * h / rho) - np.arcsinh(h / rho)) - (s2 - s1)
+    lo1, hi1 = zr[:, 0][:, None, None, None], zr[:, 1][:, None, None, None]
+    lo2, hi2 = zr[:, 0][None, :, None, None], zr[:, 1][None, :, None, None]
+    K = _vseg(rho, lo1, hi1, lo2, hi2) + _vseg(rho, lo1, hi1, -hi2, -lo2)
     return MU0 / (4 * np.pi) * np.einsum('mk,nl,mnkl->mn', wts, wts, K)
 
 
 class Model:
-    def __init__(self, geo, eps_r, tand, sigma=None, feed_len=None, edge_cell=None, max_cell=None, fmax=None, fmin=None,
+    """MoM model of planar metal on a grounded dielectric stack.
+
+    Single layer: geo = {'h', 'polys', 'ports', ['vias']} with eps_r, tand given here.
+    Multilayer: geo = {'stack': [{'h', 'er', 'tand'}, ...] (bottom-up on the ground plane),
+                       'layers': [{'name', 'interface' (1 = top of the first dielectric, ...), 'polys'}],
+                       'ports': [{..., 'layer': name}], 'vias': [{'x', 'y', 'r', 'n', 'from': name, 'to': name or 'ground'}]}
+    """
+
+    def __init__(self, geo, eps_r=None, tand=None, sigma=None, feed_len=None, edge_cell=None, max_cell=None, fmax=None, fmin=None,
                  gap_width=None, gap_cell=None, gap_growth=None, mesh_level='fast'):
         g = json.load(open(geo)) if isinstance(geo, str) else geo
-        self.h = g['h'] if 'h' in g else g['h_mm']; self.er, self.tand, self.sigma = eps_r, tand, sigma
+        self.sigma = sigma
         self.ports = g['ports']
-        polys = [shape(p) for p in g['polys']]
+        if 'stack' in g:
+            self.stack = Stack(g['stack'])
+            layers = g['layers']
+            self.legacy = False
+        else:
+            h = g['h'] if 'h' in g else g['h_mm']
+            self.stack = Stack.single(h, eps_r, tand)
+            layers = [{'name': 'top', 'interface': 1, 'polys': g['polys']}]
+            self.legacy = True
+        st = self.stack
+        self.layer_names = [l['name'] for l in layers]
+        self.layer_if = np.array([int(l['interface']) if 'interface' in l else st.interface(l['z']) for l in layers])
+        if len(set(self.layer_if)) != len(self.layer_if):
+            raise ValueError('two metal layers on the same interface')
+        for p in self.ports:
+            p['_layer'] = self.layer_names.index(p['layer']) if 'layer' in p else 0
+        # legacy attributes (single layer); for stacks: smallest dielectric thickness / largest eps for sizing
+        self.h = float(st.t.min())
+        if self.legacy:
+            self.er, self.tand = eps_r, tand
+        else:
+            self.er, self.tand = float(st.er.max()), 0.0
         from shapely.ops import unary_union
-        self.board = unary_union(polys)   # metal on the board (the feed-line extensions outside are not part of it)
+        lay_polys = [[shape(p) for p in l['polys']] for l in layers]
+        self.board_layers = [unary_union(lp) for lp in lay_polys]
+        self.board = self.board_layers[0] if self.legacy else unary_union(self.board_layers)
         wmin = min(p['width'] for p in self.ports)
-        lam_g = 3e8 / fmax / np.sqrt((eps_r + 1) / 2)
+        er_max = float(st.er.max())
+        lam_g = 3e8 / fmax / np.sqrt((er_max + 1) / 2)
         self.edge_cell = edge_cell or min(wmin / 3, 3 * self.h)
         self.max_cell = max_cell or lam_g / 15
-        self.feed_len = feed_len or max(10 * wmin, 0.35 * 3e8 / (fmin or fmax) / np.sqrt(eps_r))
+        self.feed_len = feed_len or max(10 * wmin, 0.35 * 3e8 / (fmin or fmax) / np.sqrt(er_max))
         t = time.time()
         if mesh_level == 'accurate' and gap_width is None:
             # refine only along copper edges facing slots narrower than 3 h (measured: converged band edges at ~1/3 of
@@ -60,39 +110,111 @@ class Model:
         elif mesh_level not in ('fast', 'accurate'):
             raise ValueError("mesh_level must be 'fast' or 'accurate'")
         self.mesh_level = mesh_level
-        self.mesh = M.build(polys, self.ports, self.feed_len, 0.4 * wmin, self.edge_cell, self.max_cell, gap_width=gap_width, gap_cell=gap_cell, gap_growth=gap_growth,
-                            vias=g.get('vias'))
+        # vias: (dict, upper layer index, lower layer index or -1)
+        vias = []
+        for v in g.get('vias') or []:
+            a = self.layer_names.index(v['from']) if 'from' in v else 0
+            b = v.get('to', 'ground'); b = -1 if b == 'ground' else self.layer_names.index(b)
+            if b >= 0 and self.layer_if[b] > self.layer_if[a]:
+                a, b = b, a
+            vias.append((v, a, b))
+        meshes = []
+        for li in range(len(layers)):
+            pk = [k for k, p in enumerate(self.ports) if p['_layer'] == li]
+            vl = [v for v, a, b in vias if li in (a, b)]
+            mi = M.build(lay_polys[li], [self.ports[k] for k in pk], self.feed_len, 0.4 * wmin, self.edge_cell, self.max_cell,
+                         gap_width=gap_width, gap_cell=gap_cell, gap_growth=gap_growth, vias=vl, attach=False)
+            meshes.append((mi, pk))
+        if len(meshes) == 1:
+            m = meshes[0][0]
+        else:
+            m = M.merge([mi for mi, _ in meshes])
+        # gaps back into global port order
+        order = [k for _, pk in meshes for k in pk]
+        m.gaps = [m.gaps[order.index(k)] for k in range(len(self.ports))]
+        if vias:
+            m.attach_vias([(M.via_polygon(v), a, b) for v, a, b in vias])
+        self.mesh = m
         self.t_mesh = time.time() - t
-        m = self.mesh
         self.P = m.nodes[m.tris].astype(float)
         b = m.outline.bounds; self.rmax = np.hypot(b[2] - b[0], b[3] - b[1])
-        self.gap = [m.gap_edges(k) for k in range(len(self.ports))]
+        self.gap = [m.gap_edges(k, layer=p['_layer']) for k, p in enumerate(self.ports)]
         self.G = F.gram(m) if sigma else None
-        self.Lv = via_wall_inductance(m, self.h) if len(m.via_edges) else None
+        if len(m.via_edges):
+            zt = st.z[self.layer_if[[vias[k][1] for k in m.via_of_edge]]]
+            zb = np.array([st.z[self.layer_if[vias[k][2]]] if vias[k][2] >= 0 else 0.0 for k in m.via_of_edge])
+            self.Lv = via_wall_inductance(m, np.c_[zb, zt])
+        else:
+            self.Lv = None
         t = time.time()
-        g0 = SlabGreens.__new__(SlabGreens); g0.h = self.h; g0.er = eps_r * (1 - 1j * tand)
-        self._qs_consts(g0)
+        # layer pairs (symmetric Green's functions): pid[la, lb]
+        nl = len(layers); self.pairs = []; self.pid = np.zeros((nl, nl), np.int64)
+        for la in range(nl):
+            for lb in range(la, nl):
+                self.pid[la, lb] = self.pid[lb, la] = len(self.pairs); self.pairs.append((la, lb))
+        self._qs_consts()
         self.near_fac = 3.0
         self.ptr, self.qidx = F.near_pairs(m.cent, m.diam, self.near_fac)
-        self.PAn, self.PQn = F.near_qs(self.P, m.area, m.cent, m.diam, F.Q7, F.W7, self.a_d, self.a_c, self.q_d, self.q_c,
-                                       self.near_fac, self.ptr, self.qidx)
+        self.PAn, self.PQn = F.near_qs(self.P, m.area, m.cent, m.diam, F.Q7, F.W7, m.lay, self.pid, self.a_d, self.a_c,
+                                       self.q_n, self.q_d, self.q_c, self.near_fac, self.ptr, self.qidx)
         self.t_pre = time.time() - t
         self._sampling()
 
-    def _qs_consts(self, g):
-        er = g.er; h = self.h; K = (1 - er) / (1 + er); cq = 2 / (er + 1) / (4 * np.pi * EPS0)
-        d, c = [0.0], [cq]; n = 1
-        while abs(K) ** (n - 1) > 1e-7 and n < 400:
-            d.append(2 * n * h); c.append(cq * (K - 1) * K ** (n - 1)); n += 1
-        self.q_d = np.array(d); self.q_c = np.array(c, complex)
-        self.a_d = np.array([0.0, 2 * h]); self.a_c = np.array([1, -1], complex) * MU0 / (4 * np.pi)
+    def _qs_consts(self):
+        """Quasi-static terms per layer pair: A direct + ground image, phi image series (closed form for one layer)."""
+        st = self.stack; npair = len(self.pairs)
+        self.a_d = np.zeros((npair, 2)); self.a_c = np.zeros((npair, 2), complex)
+        qd, qc = [], []
+        self._images = []
+        for k, (la, lb) in enumerate(self.pairs):
+            zo, zs = st.z[self.layer_if[la]], st.z[self.layer_if[lb]]
+            self.a_d[k] = [abs(zo - zs), zo + zs]; self.a_c[k] = np.array([1, -1]) * MU0 / (4 * np.pi)
+            if self.legacy:
+                er = st.eps[0]; h = st.t[0]; K = (1 - er) / (1 + er); cq = 2 / (er + 1) / (4 * np.pi * EPS0)
+                d, c = [0.0], [cq]; n = 1
+                while abs(K) ** (n - 1) > 1e-7 and n < 400:
+                    d.append(2 * n * h); c.append(cq * (K - 1) * K ** (n - 1)); n += 1
+                d = np.array(d); c = np.array(c, complex)
+                self._images.append(None)
+            else:
+                sd, sc = st.static_images(self.layer_if[la], self.layer_if[lb])
+                d, c = sd, 2 * sc / (4 * np.pi * EPS0)
+                self._images.append((sd, sc))
+            qd.append(d); qc.append(c)
+        M_ = max(len(d) for d in qd)
+        self.q_n = np.array([len(d) for d in qd], np.int64)
+        self.q_d = np.zeros((npair, M_)); self.q_c = np.zeros((npair, M_), complex)
+        for k in range(npair):
+            self.q_d[k, :self.q_n[k]] = qd[k]; self.q_c[k, :self.q_n[k]] = qc[k]
+
+    def greens(self, f):
+        """Tabulated Green's functions for every layer pair at f."""
+        out = []
+        for k, (la, lb) in enumerate(self.pairs):
+            if self.legacy:
+                out.append(SlabGreens(f, self.er, self.tand, self.h, self.rmax))
+            else:
+                out.append(LayeredGreens(self.stack, f, self.layer_if[la], self.layer_if[lb], self.rmax, images=self._images[k]))
+        return out
+
+    def port_zc(self, f, gam):
+        """Line impedance of each port's feed line. Single layer: closed-form microstrip (frequency independent).
+        Stack: quasi-TEM Zc = Z_air(w, z) * k0 / beta with beta from the fitted propagation constant (the inductance
+        of a line does not depend on the dielectrics)."""
+        if self.legacy:
+            return np.array([zc_hj(p['width'], self.h, self.er)[0] for p in self.ports])
+        k0 = 2 * np.pi * f / C0
+        return np.array([z_air(p['width'], self.stack.z[self.layer_if[p['_layer']]]) * k0 / gam[k].imag
+                         for k, p in enumerate(self.ports)])
 
     def _sampling(self):
         """Sparse matrices that map RWG coefficients to the inward line current at the fit cuts of each port."""
         from scipy.sparse import csr_matrix
-        m = self.mesh; Pn = m.nodes[m.tris]; self.samp = []
+        m = self.mesh; self.samp = []
         for k, p in enumerate(self.ports):
-            w = p['width']; mg = max(3 * w, 6 * self.h); sg = self.feed_len - 0.4 * w
+            on = np.where(m.lay == p['_layer'])[0]; Pn = m.nodes[m.tris[on]]
+            hp = self.stack.z[self.layer_if[p['_layer']]]
+            w = p['width']; mg = max(3 * w, 6 * hp); sg = self.feed_len - 0.4 * w
             s = np.linspace(mg, sg - mg, 41); u = (np.arange(60) + 0.5) / 60 - 0.5
             rows, cols, vals = [], [], []
             for a, si in enumerate(s):
@@ -102,24 +224,27 @@ class Model:
                     c0 = d[:, 1, 0] * d[:, 2, 1] - d[:, 1, 1] * d[:, 2, 0]
                     c1 = d[:, 2, 0] * d[:, 0, 1] - d[:, 2, 1] * d[:, 0, 0]
                     c2 = d[:, 0, 0] * d[:, 1, 1] - d[:, 0, 1] * d[:, 1, 0]
-                    t = np.where((c0 >= -1e-18) & (c1 >= -1e-18) & (c2 >= -1e-18))[0][0]
+                    tl = np.where((c0 >= -1e-18) & (c1 >= -1e-18) & (c2 >= -1e-18))[0][0]; t = on[tl]
                     for i in range(3):
                         e = m.tedge[t, i]
                         if e < 0: continue
-                        fvec = m.tsign[t, i] * m.elen[e] / (2 * m.area[t]) * (r - Pn[t, i])
+                        fvec = m.tsign[t, i] * m.elen[e] / (2 * m.area[t]) * (r - Pn[tl, i])
                         rows.append(a); cols.append(e); vals.append(fvec @ (-p['d']) * w / 60)
             self.samp.append((-s, csr_matrix((vals, (rows, cols)), shape=(len(s), m.Ne))))
 
     def assemble(self, f, far_fac=8.0):
-        """Full impedance matrix Z(f) (incl. surface impedance) and excitation V."""
+        """Full impedance matrix Z(f) (incl. surface impedance and via inductance)."""
         m = self.mesh
-        g = SlabGreens(f, self.er, self.tand, self.h, self.rmax)
-        r = g.tab_rho[1:]; lr0 = np.log(r[0]); dlr = np.log(r[-1] / r[0]) / (len(r) - 1)
+        gs = self.greens(f)
+        r = gs[0].tab_rho[1:]; lr0 = np.log(r[0]); dlr = np.log(r[-1] / r[0]) / (len(r) - 1)
+        T = lambda a: np.ascontiguousarray(np.array([getattr(g, a)[1:] for g in gs]))
+        rA, rq, tA, tq = T('remA'), T('remq'), T('totA'), T('totq')
         Z = F.fill_f(self.P, m.area, m.cent, m.diam, m.tedge, m.tsign.astype(float), m.elen, m.Ne,
-                     F.Q7, F.W7, F.Q3, F.W3, self.ptr, self.qidx, self.PAn, self.PQn, lr0, dlr, len(r),
-                     g.remA[1:].real.copy(), g.remA[1:].imag.copy(), g.remq[1:].real.copy(), g.remq[1:].imag.copy(),
-                     g.totA[1:].real.copy(), g.totA[1:].imag.copy(), g.totq[1:].real.copy(), g.totq[1:].imag.copy(),
-                     complex(g.remA[0]), complex(g.remq[0]), 2 * np.pi * f, far_fac)
+                     F.Q7, F.W7, F.Q3, F.W3, self.ptr, self.qidx, self.PAn, self.PQn, m.lay, self.pid, lr0, dlr, len(r),
+                     rA.real.copy(), rA.imag.copy(), rq.real.copy(), rq.imag.copy(),
+                     tA.real.copy(), tA.imag.copy(), tq.real.copy(), tq.imag.copy(),
+                     np.array([g.remA[0] for g in gs], complex), np.array([g.remq[0] for g in gs], complex),
+                     2 * np.pi * f, far_fac)
         if self.sigma:
             w = 2 * np.pi * f; Zs = (1 + 1j) * np.sqrt(w * MU0 / (2 * self.sigma))
             Z += Zs * self.G
@@ -139,6 +264,7 @@ class Model:
     def solve(self, f, near_fac=3.0, far_fac=8.0):
         m = self.mesh; tm = {}
         t = time.time(); Z = self.assemble(f, far_fac); tm['fill'] = time.time() - t
+        self._last_f = f
         V = self.excitation()
         t = time.time(); lu = sla.lu_factor(Z, check_finite=False, overwrite_a=True); X = sla.lu_solve(lu, V, check_finite=False)
         tm['solve'] = time.time() - t
@@ -154,7 +280,7 @@ class Model:
         """
         A, B = self._last_AB
         c = np.linalg.solve(A, np.eye(len(self.ports))[:, k])
-        zc = np.array([zc_hj(p['width'], self.h, self.er)[0] for p in self.ports])
+        zc = self.port_zc(self._last_f, self._last_gams)
         return X @ c, B @ c, zc
 
     def line_current(self, X, k, s):
@@ -162,7 +288,7 @@ class Model:
         p = self.ports[k]; m = self.mesh; w = p['width']
         u = (np.arange(60) + 0.5) / 60 - 0.5
         pts = np.array(p['ref'])[None, :] + p['d'][None, :] * s + p['t'][None, :] * (u[:, None] * w)
-        J = m.current_density(X, pts)  # (60,2,K)
+        J = m.current_density(X, pts, layer=p['_layer'])  # (60,2,K)
         Jn = np.einsum('mik,i->mk', J, -p['d'])
         return Jn.mean(0) * w
 
@@ -182,11 +308,12 @@ class Model:
         lhs = np.concatenate([d[1][1:-1].ravel() for d in data]); rhs = np.concatenate([(d[1][2:] + d[1][:-2]).ravel() for d in data])
         c = np.vdot(lhs, rhs) / np.vdot(lhs, lhs); z = c / 2 + np.sqrt(c * c / 4 - 1 + 0j)
         g0 = np.log(z) / dx; g0 = -g0 if g0.imag < 0 else g0
-        widths = sorted(set(round(p['width'], 9) for p in self.ports)); gam_w = {}
+        wkey = lambda p: (round(p['width'], 9), p['_layer'])
+        widths = sorted(set(wkey(p) for p in self.ports)); gam_w = {}
         if gam_given is not None:
             gam_w = gam_given; widths = []
         for wv in widths:
-            ks = [k for k, p in enumerate(self.ports) if round(p['width'], 9) == wv]
+            ks = [k for k, p in enumerate(self.ports) if wkey(p) == wv]
             fun = lambda v: sum(resid(v[0] + 1j * v[1], *data[k])[2] for k in ks)
             if gam_start is None:
                 r = minimize(fun, [abs(g0.real), g0.imag], method='Nelder-Mead', options={'xatol': 1e-6, 'fatol': 1e-14, 'maxiter': 400})
@@ -203,17 +330,18 @@ class Model:
             gam_w[wv] = r.x[0] + 1j * r.x[1]
         gams = []
         for k, p in enumerate(self.ports):
-            gam = gam_w[round(p['width'], 9)]; gams.append(gam)
+            gam = gam_w[wkey(p)]; gams.append(gam)
             E, coef, _ = resid(gam, *data[k])
             A[k] = coef[0]; B[k] = -coef[1]
         S = B @ np.linalg.inv(A)
-        self._last_gam_w = gam_w; self._last_AB = (A, B)
+        self._last_gam_w = gam_w; self._last_AB = (A, B); self._last_gams = np.array(gams)
         return S, np.array(gams)
 
 
 def renorm(S, zc, z0=50.0):
     n = S.shape[0]; I = np.eye(n)
-    Z = zc * (I + S) @ np.linalg.inv(I - S)
+    zc = np.broadcast_to(np.asarray(zc, complex), (n,))
+    Z = zc[:, None] * ((I + S) @ np.linalg.inv(I - S))
     return (Z - z0 * I) @ np.linalg.inv(Z + z0 * I)
 
 
@@ -242,12 +370,11 @@ def aaa(z, F, tol=1e-10, mmax=None):
 
 
 def adaptive_sweep(model, fmin, fmax, n0=5, tol=2e-3, nmax=40, ngrid=201, log=print):
-    zc, _ = zc_hj(model.ports[0]['width'], model.h, model.er)
     fs, Ss, t_sol = [], [], 0.0
     def run(f):
         nonlocal t_sol
         t = time.time(); S, gam, tm, X = model.solve(f); t_sol += time.time() - t
-        fs.append(f); Ss.append(renorm(S, zc))
+        fs.append(f); Ss.append(renorm(S, model.port_zc(f, gam)))
     for f in np.linspace(fmin, fmax, n0): run(f)
     grid = np.linspace(fmin, fmax, ngrid); prev = None; ok = 0
     while len(fs) < nmax:
@@ -324,7 +451,6 @@ def rb_sweep(model, fmin, fmax, nnodes=None, tol=1e-4, ngrid=201, kmax=40, log=N
     if gpu is None: gpu = _have_gpu()
     if gpu: reuse_lu = False   # measured on RTX 2080 Ti: GMRES reuse mostly fails at large N, fresh GPU LU is cheaper
     tm = {'fill': 0.0, 'lu': 0.0, 'proj': 0.0, 'greedy': 0.0, 'waves': 0.0}
-    zc, _ = zc_hj(model.ports[0]['width'], model.h, model.er)
     xn = np.cos((2 * np.arange(nnodes) + 1) * np.pi / (2 * nnodes))
     fn = (fmin + fmax) / 2 + (fmax - fmin) / 2 * xn
     t = time.time()
@@ -410,42 +536,8 @@ def rb_sweep(model, fmin, fmax, nnodes=None, tol=1e-4, ngrid=201, kmax=40, log=N
     # per-frequency joint gamma fit (as in the direct solver), warm-started from the neighbouring frequency
     S = np.zeros((ngrid, P, P), complex); gs = None
     for i in range(ngrid):
-        S[i] = renorm(model.waves(None, data=dat(i), gam_start=gs)[0], zc); gs = model._last_gam_w
+        Si, gi = model.waves(None, data=dat(i), gam_start=gs)
+        S[i] = renorm(Si, model.port_zc(grid[i], gi)); gs = model._last_gam_w
     tm['waves'] += time.time() - t
     tm['gpu'] = bool(gpu); tm['N'] = int(N)
     return grid, S, np.array(snaps), tm, err
-
-
-def fit_gamma_global(model, grid, xs, I_all, fmin, fmax, nsub=31):
-    """gamma(f) = alpha(f) + j*w/c*n(f), n and alpha quadratic in f; variable projection over all ports of one width."""
-    from scipy.optimize import minimize
-    sub = np.unique(np.linspace(0, len(grid) - 1, nsub).astype(int))
-    xf = (2 * grid - fmin - fmax) / (fmax - fmin); w = 2 * np.pi * grid / 299792458.0
-    widths = sorted(set(round(p['width'], 9) for p in model.ports)); out = {}
-    def gam_of(v, i):
-        x = xf[i]; return abs(v[3]) + 1j * w[i] * (v[0] + v[1] * x + v[2] * x * x)
-    for wv in widths:
-        ks = [k for k, p in enumerate(model.ports) if round(p['width'], 9) == wv]
-        D = [(xs[k], I_all[k][sub]) for k in ks]   # I (nsub, 41, P)
-        def obj(v):
-            g = gam_of(v, sub)                                     # (nsub,)
-            tot = 0.0
-            for x, I in D:
-                e1 = np.exp(-g[:, None] * x[None]); e2 = np.exp(g[:, None] * x[None])
-                E = np.stack([e1, e2], -1)                          # (nsub, 41, 2)
-                EH = E.conj().transpose(0, 2, 1)
-                coef = np.linalg.solve(EH @ E, EH @ I)
-                r = I - E @ coef
-                tot += np.sum(np.abs(r) ** 2 / np.sum(np.abs(I) ** 2, axis=1, keepdims=True))
-            return tot
-        n0 = np.sqrt(zc_hj(wv, model.h, model.er.real if np.iscomplexobj(model.er) else model.er)[1])
-        best = None
-        for st in [[n0, 0, 0, 0.05]]:
-            r = minimize(obj, st, method='Nelder-Mead', options={'xatol': 1e-7, 'fatol': 1e-12, 'maxiter': 4000, 'maxfev': 6000, 'adaptive': True})
-            best = r if best is None or r.fun < best.fun else best
-        v = best.x; model._gam_fit = (wv, v, best.fun)
-        out[wv] = v
-    def gfun(f):
-        x = (2 * f - fmin - fmax) / (fmax - fmin); ww = 2 * np.pi * f / 299792458.0
-        return {wv: abs(v[3]) + 1j * ww * (v[0] + v[1] * x + v[2] * x * x) for wv, v in out.items()}
-    return gfun

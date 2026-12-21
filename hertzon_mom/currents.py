@@ -9,8 +9,9 @@ import numpy as np
 from shapely import contains_xy
 
 
-def surface_currents(model, f, port=0, power=1.0, X=None):
-    """Current density at f with ``power`` watts incident at port ``port``, the other ports matched.
+def surface_currents(model, f, port=0, power=1.0, X=None, layer=0):
+    """Current density on metal layer ``layer`` at f with ``power`` watts incident at port ``port``, the other ports
+    matched.
 
     Returns a dict with
       nodes (Nn,2) m, tris (Nt,3) board triangles, area (Nt,) m^2, J (Nt,2) complex A/m at the centroids,
@@ -31,7 +32,7 @@ def surface_currents(model, f, port=0, power=1.0, X=None):
         e = m.tedge[:, i]; ok = e >= 0
         k = np.where(ok, m.tsign[:, i] * m.elen[np.maximum(e, 0)] / (2 * m.area) * x[np.maximum(e, 0)], 0)
         J += k[:, None] * (c - P[:, i, :])
-    on = contains_xy(model.board.buffer(1e-9), c[:, 0], c[:, 1])
+    on = contains_xy(model.board_layers[layer].buffer(1e-9), c[:, 0], c[:, 1]) & (m.lay == layer)
     tris = m.tris[on]; J = J[on]; area = m.area[on]
     used = np.unique(tris); remap = -np.ones(len(m.nodes), int); remap[used] = np.arange(len(used))
     nodes = m.nodes[used]; tris = remap[tris]

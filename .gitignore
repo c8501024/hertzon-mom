@@ -6,3 +6,5 @@ build/
 dist/
 *.s1p.out
 results/
+validation/multilayer/mom_*.json
+validation/multilayer/*.png

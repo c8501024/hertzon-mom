@@ -12,10 +12,15 @@ filters, couplers and feed networks with full electromagnetic coupling in second
 
 ## What it does
 
-- **Exact layered-medium Green's functions** for a grounded slab with complex permittivity. A closed-form
-  quasi-static image series plus a smooth Sommerfeld remainder, tabulated over distance.
+- **Exact layered-medium Green's functions** for a stack of dielectric layers on a ground plane, with complex
+  permittivity and metal on any interface. The quasi-static part (direct term, ground image and the image series
+  of the scalar potential) is extracted in closed form; the smooth Sommerfeld remainder is integrated numerically
+  and tabulated over distance. For a single layer the image series is the classic closed form.
 - **Mixed-potential integral equation with RWG basis functions** on a triangular mesh (gmsh). Analytic potential
   integrals handle the singular near terms. The frequency-independent part is computed only once.
+- **Multiple metal layers:** any number of metal layers in the stack, ports on any layer, and vias between two
+  layers or to the ground plane. A via between layers is one basis per wall facet whose halves sit on the two
+  layers, joined by a vertical current.
 - **Vias to ground:** each via is a polygonal hole in the copper. Every wall facet carries a half-RWG function on
   the copper that continues as a uniform vertical current down to the ground plane. The wall inductance comes
   from the partial inductance of these strips and their ground images, in closed form along z. It agrees with
@@ -95,6 +100,8 @@ resonance slightly, radiates into the lower half space and changes the pattern n
 
 ### Geometry format
 
+Single layer:
+
 ```json
 {
   "h": 0.000508,
@@ -128,6 +135,19 @@ The MoM itself has converged here. A global refinement up to 20,000 unknowns mov
 the FEM reference had not fully converged either and kept moving towards the MoM as its mesh was refined.
 Missing ground loss explains about 0.2 dB less insertion loss on the edge-coupled filter.
 
+**Two metal layers.** Two cases on a 2 × 0.508 mm stack (ε_r 3.66), compared with adaptive FEM converged to
+ΔS < 0.005 (about 50,000–70,000 tetrahedra):
+
+| Case | MoM unknowns | MoM time | MoM notch | FEM notch | FEM time |
+|---|---|---|---|---|---|
+| A: half-wave resonator on the inner layer crossing under the top line | 1,026 | 6 s | 5.510 GHz | 5.550 GHz (−0.7 %) | 527 s |
+| B: via from the top line to an open stub on the inner layer | 1,343 | 6 s | 4.040 GHz | 4.075 GHz (−0.9 %) | 338 s |
+
+A four times finer MoM mesh gives the same notches, so the MoM has converged. The FEM model has a finite board
+(30 mm wide) and lumped ports, which explains part of the remaining offset.
+
+![Two metal layers against FEM](docs/img/multilayer_vs_fem.png)
+
 Against a direct solve at every frequency, the reduced-basis sweep agrees to better than 1e-3 in S
 (`tests/test_sweep.py`).
 
@@ -145,7 +165,12 @@ Below about 5,000 unknowns the GPU gains little, because filling the matrix domi
 
 ## Limitations
 
-- One metal layer on a grounded slab. Multilayer stacks are not implemented yet.
+- No top ground plane or stripline cover yet; the top of the stack is open (air).
+- Port lines must reference the ground plane at z = 0 (no other metal under the feed lines). The line impedance
+  of a port on a stack is the quasi-TEM value Z_air(w, z) · k0 / β with β from the fitted propagation constant;
+  for a single layer it is the closed-form microstrip formula.
+- Vias carry a uniform vertical current. Its coupling to horizontal currents and the effect of the dielectric on
+  it are neglected, which is good for vias that are short compared with the wavelength.
 - The far field includes the horizontal copper currents only. The vertical via currents are left out, which is
   a small error for thin substrates.
 - The substrate and the ground plane are laterally infinite. Antennas at the board edge and finite ground planes
@@ -159,6 +184,7 @@ Below about 5,000 unknowns the GPU gains little, because filling the matrix domi
 ```
 hertzon_mom/
   greens.py     grounded-slab Green's functions (image series + Sommerfeld remainder)
+  stack.py      multilayer stack: transmission-line Green's functions, static image series, tabulation
   integrals.py  analytic triangle potentials, numba matrix fill, near-pair precomputation
   mesh.py       gmsh triangulation, feed lines, delta gaps, slot refinement, RWG bookkeeping
   solver.py     Model, port wave fit, reduced-basis sweep, GPU/CPU LU
