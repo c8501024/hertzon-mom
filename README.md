@@ -37,6 +37,10 @@ filters, couplers and feed networks with full electromagnetic coupling in second
   one port with the other ports matched, the current through each via, a colour plot with arrows, and VTK
   export. Field names follow Hertzon: `ComplexMag_J` is the phase-independent magnitude, `Mag_J` the value at a
   phase.
+- **E and H fields** in and above the board (`hertzon_mom.nearfield.near_fields`) on planes z = const, from the
+  currents and the exact charges of the solution through the spectral Green's functions of the stack (FFT).
+  On a matched microstrip the Poynting flux through a cross-section gives the 1 W fed in within 4 %, and the
+  line voltage within 1 %.
 - **Port line impedance** from a 2D static solution of the line cross-section in the stack (microstrip, embedded
   line, stripline, line over an inner plane); within 0.1 % of the exact stripline and closed-form microstrip
   values.
@@ -198,6 +202,8 @@ Below about 5,000 unknowns the GPU gains little, because filling the matrix domi
   dielectric on its inductance are neglected, which is good for vias that are short compared with the
   wavelength. Radiation of vias into the parallel-plate mode is included between two ground planes, but not
   the surface-wave radiation of vias on a board without a top plane.
+- The E and H fields are for display: the grid limits them close to metal edges, the dielectric gets a small
+  extra loss (tan delta at least 0.002) against the periodic copies of the FFT, and via currents are left out.
 - The far field includes the horizontal copper currents only. The vertical via currents are left out, which is
   a small error for thin substrates.
 - The substrate and the ground plane are laterally infinite. Antennas at the board edge and finite ground planes
@@ -217,6 +223,7 @@ hertzon_mom/
   solver.py     Model, port wave fit, reduced-basis sweep, GPU/CPU LU
   farfield.py   radiation pattern, gain, directivity and efficiency
   currents.py   surface current density, via currents, plot and VTK export
+  nearfield.py  E and H fields in and above the board (spectral domain, FFT)
   io.py         geometry loader, Touchstone writer, one-call sweep
   cli.py        command line
 examples/       geometries, FEM reference data, run_examples.py, patch_antenna.py
