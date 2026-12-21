@@ -37,3 +37,14 @@ def test_explicit_port_direction():
     m2 = Model(g2, 3.66, 0.0037, fmin=2.0e9, fmax=2.9e9)
     assert m1.mesh.Ne == m2.mesh.Ne
     assert np.abs(m1.solve(2.4e9)[0] - m2.solve(2.4e9)[0]).max() < 1e-9
+
+
+def test_wide_band_sweep_checks_its_interpolation():
+    """1:3 and wider: w*Z needs more interpolation nodes than a narrow band; the sweep finds that out itself
+    (with 5 fixed nodes, 1-6 GHz on a microstrip line was off by 0.02 in S)."""
+    m = Model(load_geometry(GEO), 3.66, 0.0037, fmin=1.0e9, fmax=4.0e9)
+    fr = np.array([1.0e9, 1.7e9, 2.45e9, 3.3e9, 4.0e9])
+    f, S, snaps, tm, err = rb_sweep(m, 1.0e9, 4.0e9, tol=1e-4, freqs=fr, z0=None, gpu=False)
+    assert tm['interp_check'][-1][1] <= 1e-4
+    for i in range(len(fr)):
+        assert np.abs(S[i] - m.solve(f[i])[0]).max() < 2e-3

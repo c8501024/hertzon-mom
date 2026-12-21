@@ -1,5 +1,5 @@
 """Model set-up, port extraction and frequency sweeps: geometry JSON -> S-parameters at the port reference planes."""
-import json, time
+import json, os, time
 import numpy as np
 import scipy.linalg as sla
 from shapely.geometry import shape
@@ -488,6 +488,21 @@ def _lag(x, nodes):
     return c
 
 
+def _free_memory() -> float:
+    """Available memory in bytes (0 when unknown)."""
+    try:
+        import psutil
+        return float(psutil.virtual_memory().available)
+    except Exception:
+        try:
+            return float(os.sysconf('SC_AVPHYS_PAGES') * os.sysconf('SC_PAGE_SIZE'))
+        except Exception:
+            return 0.0
+
+
+NNODES_MAX = 9   # interpolation nodes of w*Z at most (fills held at once)
+
+
 def rb_sweep(model, fmin, fmax, nnodes=None, tol=1e-4, ngrid=201, kmax=40, log=None, reuse_lu=None, gpu=None,
              freqs=None, z0=50.0):
     """Reduced-basis frequency sweep.
@@ -500,96 +515,147 @@ def rb_sweep(model, fmin, fmax, nnodes=None, tol=1e-4, ngrid=201, kmax=40, log=N
     impedance S is renormalised to (scalar or one per port); None keeps every port referred to its own line
     impedance. The line impedances are in timings['zc'] (one row per frequency).
     """
-    nnodes = nnodes or (4 if fmax / fmin < 1.6 else 5)
+    adapt = nnodes is None
+    # first guess (measured): 3 nodes up to a 1:1.6 band, 5 up to 1:3, else 9. The adaptive check refines 3 -> 5
+    # -> 9 -> 17 (Chebyshev points with the ends are nested: the fills are kept; 17 only while they take less than a
+    # quarter of the free memory, each is N^2 complex); beyond that the band is split in two halves.
+    nnodes = nnodes or (3 if fmax / fmin < 1.6 else 5 if fmax / fmin < 3 else 9)
+    N0 = model.mesh.Ne
+    nmax = 17 if 17 * 16.0 * N0 ** 2 < 0.25 * _free_memory() else NNODES_MAX   # 17 nested nodes when they fit
     # LU reuse (GMRES with an earlier LU as preconditioner) only pays off for large N: measured at N~3000 it needs
     # 30-60 iterations per port, slower than a fresh single-precision LU
     if reuse_lu is None: reuse_lu = model.mesh.Ne > 8000
     if gpu is None: gpu = _have_gpu()
     if gpu: reuse_lu = False   # measured on RTX 2080 Ti: GMRES reuse mostly fails at large N, fresh GPU LU is cheaper
     tm = {'fill': 0.0, 'lu': 0.0, 'proj': 0.0, 'greedy': 0.0, 'waves': 0.0}
-    xn = np.cos((2 * np.arange(nnodes) + 1) * np.pi / (2 * nnodes))
-    fn = (fmin + fmax) / 2 + (fmax - fmin) / 2 * xn
-    t = time.time()
-    Wn = [model.assemble(f) * (2 * np.pi * f) for f in fn]
-    tm['fill'] += time.time() - t
     V = model.excitation(); N, P = V.shape
     grid = np.linspace(fmin, fmax, ngrid) if freqs is None else np.asarray(freqs, float).ravel()
     if freqs is not None:
         if grid.min() < fmin * (1 - 1e-9) or grid.max() > fmax * (1 + 1e-9):
             raise ValueError('rb_sweep: freqs must lie inside fmin..fmax')
         ngrid = len(grid)
-    C = np.array([_lag((2 * f - fmin - fmax) / (fmax - fmin), xn) for f in grid])  # (ngrid, nnodes)
     om = 2 * np.pi * grid
-    Q = np.zeros((N, 0), complex); B = [np.zeros((N, 0), complex) for _ in range(nnodes)]
-    snaps = []
-    from scipy.linalg.blas import zaxpy
-    def Wf(f):
-        c = _lag((2 * f - fmin - fmax) / (fmax - fmin), xn)
-        W = Wn[0] * c[0]
-        Wr = W.reshape(-1)
-        for l in range(1, nnodes): zaxpy(Wn[l].reshape(-1), Wr, a=complex(c[l]))
-        return W
-    f_new = (fmin + fmax) / 2; lus = []; y_new = None
     vv = np.linalg.norm(V, axis=0) ** 2
+    # w*Z is interpolated from nnodes fills. The greedy residual is measured against that interpolant, so the
+    # interpolant itself is checked afterwards: (exact fill - interpolant) applied to the reduced solution, between
+    # nodes. Too large (a wide band: 1-6 GHz needs ~13 nodes) -> more nodes, again.
+    # (Before the check, a 1:6 band with 5 fixed nodes gave errors of 0.02 in S.)
+    fills = {}
+
+    def fill(x):
+        k = round(float(x), 12)
+        if k not in fills:
+            f = (fmin + fmax) / 2 + (fmax - fmin) / 2 * x
+            t = time.time()
+            fills[k] = model.assemble(f) * (2 * np.pi * f)
+            tm['fill'] += time.time() - t
+        return fills[k]
+
     while True:
-        t = time.time()
-        W = Wf(f_new); rhs = 2 * np.pi * f_new * V
-        X = None
-        if lus and reuse_lu:
-            # reuse the LU of the nearest earlier snapshot as preconditioner; start from the reduced solution
-            from scipy.sparse.linalg import gmres, LinearOperator
-            j = int(np.argmin([abs(fl - f_new) for fl, _ in lus])); lu0 = lus[j][1]
-            Mop = LinearOperator((N, N), matvec=lambda v: lu0.solve(v), dtype=complex)
-            Aop = LinearOperator((N, N), matvec=lambda v: W @ v, dtype=complex)
-            X = np.zeros((N, P), complex); ok = True; it_tot = 0
-            for p in range(P):
-                cnt = [0]
-                x0 = Q @ y_new[:, p] if y_new is not None else None
-                xp, info = gmres(Aop, rhs[:, p], x0=x0, M=Mop, rtol=1e-9, restart=80, maxiter=2,
-                                 callback=lambda r: cnt.__setitem__(0, cnt[0] + 1), callback_type='pr_norm')
-                it_tot += cnt[0]; X[:, p] = xp
-                if np.linalg.norm(rhs[:, p] - W @ xp) > 1e-8 * np.linalg.norm(rhs[:, p]): ok = False; break
-            tm.setdefault('gmres_its', []).append(it_tot if ok else -it_tot)
-            if not ok: X = None
-        if X is None:
-            # single-precision LU + iterative refinement in double
-            lu = _LU32(W, gpu)
-            if reuse_lu: lus.append((f_new, lu))
-            tm['n_lu'] = tm.get('n_lu', 0) + 1
-            X = lu.solve(rhs)
-            for _ in range(6):
-                R = rhs - W @ X
-                if np.linalg.norm(R) < 1e-10 * np.linalg.norm(rhs): break
-                X += lu.solve(R)
-        tm.setdefault('refine_res', []).append(float(np.linalg.norm(rhs - W @ X) / np.linalg.norm(rhs)))
-        del W
-        tm['lu'] += time.time() - t; snaps.append(f_new)
-        t = time.time()
-        for _ in range(2):
-            X = X - Q @ (Q.conj().T @ X)
-        Xq, _ = np.linalg.qr(X)
-        Q = np.hstack([Q, Xq])
-        for l in range(nnodes): B[l] = np.hstack([B[l], Wn[l] @ Xq])
-        m_ = Q.shape[1]
-        A = np.array([Q.conj().T @ B[l] for l in range(nnodes)])          # (n, m, m)
-        Gm = np.array([[B[l].conj().T @ B[k] for k in range(nnodes)] for l in range(nnodes)])  # (n, n, m, m)
-        H = np.array([B[l].conj().T @ V for l in range(nnodes)])           # (n, m, P)
-        QV = Q.conj().T @ V
-        tm['proj'] += time.time() - t
-        t = time.time()
-        Ar = np.einsum('gl,lij->gij', C, A)
-        Y = np.linalg.solve(Ar, om[:, None, None] * QV[None])               # (ngrid, m, P)
-        Gr = np.einsum('gl,gk,lkij->gij', C.conj(), C, Gm)
-        Hr = np.einsum('gl,lip->gip', C.conj(), H)
-        quad = np.einsum('gip,gij,gjp->gp', Y.conj(), Gr, Y).real
-        cross = np.einsum('gip,gip->gp', Y.conj(), Hr).real * om[:, None]
-        res = np.sqrt(np.maximum(quad - 2 * cross + om[:, None] ** 2 * vv[None], 0)) / (om[:, None] * np.sqrt(vv)[None])
-        err = res.max(1)
-        err[np.isin(grid, snaps)] = 0
-        tm['greedy'] += time.time() - t
-        if log: log(f'k={len(snaps)} m={m_} maxres={err.max():.2e} at {grid[err.argmax()]/1e9:.4f} GHz')
-        if err.max() < tol or len(snaps) >= kmax: break
-        f_new = grid[int(err.argmax())]; y_new = Y[int(err.argmax())]
+        xn = np.cos(np.pi * np.arange(nnodes) / (nnodes - 1)) if adapt else \
+            np.cos((2 * np.arange(nnodes) + 1) * np.pi / (2 * nnodes))
+        Wn = [fill(x) for x in xn]
+        C = np.array([_lag((2 * f - fmin - fmax) / (fmax - fmin), xn) for f in grid])  # (ngrid, nnodes)
+        Q = np.zeros((N, 0), complex); B = [np.zeros((N, 0), complex) for _ in range(nnodes)]
+        snaps = []
+        from scipy.linalg.blas import zaxpy
+        def Wf(f):
+            c = _lag((2 * f - fmin - fmax) / (fmax - fmin), xn)
+            W = Wn[0] * c[0]
+            Wr = W.reshape(-1)
+            for l in range(1, nnodes): zaxpy(Wn[l].reshape(-1), Wr, a=complex(c[l]))
+            return W
+        f_new = (fmin + fmax) / 2; lus = []; y_new = None
+        while True:
+            t = time.time()
+            W = Wf(f_new); rhs = 2 * np.pi * f_new * V
+            X = None
+            if lus and reuse_lu:
+                # reuse the LU of the nearest earlier snapshot as preconditioner; start from the reduced solution
+                from scipy.sparse.linalg import gmres, LinearOperator
+                j = int(np.argmin([abs(fl - f_new) for fl, _ in lus])); lu0 = lus[j][1]
+                Mop = LinearOperator((N, N), matvec=lambda v: lu0.solve(v), dtype=complex)
+                Aop = LinearOperator((N, N), matvec=lambda v: W @ v, dtype=complex)
+                X = np.zeros((N, P), complex); ok = True; it_tot = 0
+                for p in range(P):
+                    cnt = [0]
+                    x0 = Q @ y_new[:, p] if y_new is not None else None
+                    xp, info = gmres(Aop, rhs[:, p], x0=x0, M=Mop, rtol=1e-9, restart=80, maxiter=2,
+                                     callback=lambda r: cnt.__setitem__(0, cnt[0] + 1), callback_type='pr_norm')
+                    it_tot += cnt[0]; X[:, p] = xp
+                    if np.linalg.norm(rhs[:, p] - W @ xp) > 1e-8 * np.linalg.norm(rhs[:, p]): ok = False; break
+                tm.setdefault('gmres_its', []).append(it_tot if ok else -it_tot)
+                if not ok: X = None
+            if X is None:
+                # single-precision LU + iterative refinement in double
+                lu = _LU32(W, gpu)
+                if reuse_lu: lus.append((f_new, lu))
+                tm['n_lu'] = tm.get('n_lu', 0) + 1
+                X = lu.solve(rhs)
+                for _ in range(6):
+                    R = rhs - W @ X
+                    if np.linalg.norm(R) < 1e-10 * np.linalg.norm(rhs): break
+                    X += lu.solve(R)
+            tm.setdefault('refine_res', []).append(float(np.linalg.norm(rhs - W @ X) / np.linalg.norm(rhs)))
+            del W
+            tm['lu'] += time.time() - t; snaps.append(f_new)
+            t = time.time()
+            for _ in range(2):
+                X = X - Q @ (Q.conj().T @ X)
+            Xq, _ = np.linalg.qr(X)
+            Q = np.hstack([Q, Xq])
+            for l in range(nnodes): B[l] = np.hstack([B[l], Wn[l] @ Xq])
+            m_ = Q.shape[1]
+            A = np.array([Q.conj().T @ B[l] for l in range(nnodes)])          # (n, m, m)
+            Gm = np.array([[B[l].conj().T @ B[k] for k in range(nnodes)] for l in range(nnodes)])  # (n, n, m, m)
+            H = np.array([B[l].conj().T @ V for l in range(nnodes)])           # (n, m, P)
+            QV = Q.conj().T @ V
+            tm['proj'] += time.time() - t
+            t = time.time()
+            Ar = np.einsum('gl,lij->gij', C, A)
+            Y = np.linalg.solve(Ar, om[:, None, None] * QV[None])               # (ngrid, m, P)
+            Gr = np.einsum('gl,gk,lkij->gij', C.conj(), C, Gm)
+            Hr = np.einsum('gl,lip->gip', C.conj(), H)
+            quad = np.einsum('gip,gij,gjp->gp', Y.conj(), Gr, Y).real
+            cross = np.einsum('gip,gip->gp', Y.conj(), Hr).real * om[:, None]
+            res = np.sqrt(np.maximum(quad - 2 * cross + om[:, None] ** 2 * vv[None], 0)) / (om[:, None] * np.sqrt(vv)[None])
+            err = res.max(1)
+            err[np.isin(grid, snaps)] = 0
+            tm['greedy'] += time.time() - t
+            if log: log(f'k={len(snaps)} m={m_} maxres={err.max():.2e} at {grid[err.argmax()]/1e9:.4f} GHz')
+            if err.max() < tol or len(snaps) >= kmax: break
+            f_new = grid[int(err.argmax())]; y_new = Y[int(err.argmax())]
+        if not adapt:
+            break
+        # check at the nodes of the next level (nested) nearest to x = -0.5 and 0.5: their fills are reused there
+        nxt = np.cos(np.pi * (2 * np.arange(nnodes - 1) + 1) / (2 * (nnodes - 1)))
+        rc = 0.0
+        for x in {float(nxt[np.argmin(abs(nxt + 0.5))]), float(nxt[np.argmin(abs(nxt - 0.5))])}:
+            w = np.pi * (fmin + fmax + (fmax - fmin) * x)
+            y = np.linalg.solve(np.einsum('l,lij->ij', _lag(x, xn), A), w * QV)
+            X = Q @ y
+            R = fill(x) @ X - Wf((fmin + fmax) / 2 + (fmax - fmin) / 2 * x) @ X   # the interpolation error only
+            rc = max(rc, float((np.linalg.norm(R, axis=0) / (w * np.sqrt(vv))).max()))
+        tm.setdefault('interp_check', []).append((nnodes, rc))
+        if log: log(f'{nnodes} interpolation nodes: true residual {rc:.2e}')
+        if rc <= tol:
+            break
+        if 2 * nnodes - 1 > nmax:
+            # too wide for one interpolant: both halves on their own
+            del Wn, fills, B, Q, lus
+            fm = 0.5 * (fmin + fmax)
+            lo, hi = grid[grid <= fm], grid[grid > fm]
+            if log: log(f'band {fmin/1e9:.4g}-{fmax/1e9:.4g} GHz split at {fm/1e9:.4g} GHz')
+            parts = [rb_sweep(model, a, b, None, tol, ngrid, kmax, log, reuse_lu, gpu, freqs=g, z0=z0)
+                     for a, b, g in ((fmin, fm, lo), (fm, fmax, hi)) if len(g)]
+            S = np.concatenate([q[1] for q in parts]); err = np.concatenate([q[4] for q in parts])
+            tm2 = {k: sum(q[3].get(k, 0.0) for q in parts) for k in ('fill', 'lu', 'proj', 'greedy', 'waves', 'n_lu')}
+            tm2['fill'] += tm['fill']; tm2['lu'] += tm['lu']; tm2['n_lu'] += tm.get('n_lu', 0)
+            tm2['zc'] = np.concatenate([q[3]['zc'] for q in parts])
+            tm2['interp_check'] = tm['interp_check'] + [c for q in parts for c in q[3].get('interp_check', [])]
+            tm2['gpu'] = bool(gpu); tm2['N'] = int(N); tm2['split'] = True
+            return grid, S, np.concatenate([q[2] for q in parts]), tm2, err
+        nnodes = 2 * nnodes - 1
     t = time.time()
     MQ = [(x, Mk @ Q) for x, Mk in model.samp]                 # port samples of the basis (41, m)
     dat = lambda i: [(x, MQk @ Y[i]) for x, MQk in MQ]
