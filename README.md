@@ -57,6 +57,28 @@ hertzon-mom examples/geometry/edge.json --er 3.66 --tand 0.0037 --sigma 5.8e7 \
             --fmin 2.5e9 --fmax 8e9 --mesh accurate --out edge.s2p
 ```
 
+### Example: patch antenna
+
+`examples/patch_antenna.py` builds an inset-fed patch for 2.45 GHz on 1.6 mm FR4. It takes the size from the
+transmission-line model and then sweeps the inset depth. Each of the six designs is a full-wave sweep of about
+1,800 unknowns and takes 2–3 s, so the whole study runs in about 25 s on four CPU cores. The best inset (9 mm)
+reaches −20 dB at 2.450 GHz, with a −10 dB band from 2.425 to 2.470 GHz.
+
+![Inset-fed patch antenna, inset sweep](docs/img/patch_antenna.png)
+
+The geometry is built in Python with shapely, so any parametric layout works the same way:
+
+```python
+from shapely.geometry import box, mapping
+patch = box(-W/2, y0, W/2, y0 + L).difference(box(-wf/2 - g, y0, wf/2 + g, y0 + inset))
+metal = patch.union(box(-wf/2, 0, wf/2, y0 + inset))
+geo = {"h": 1.6e-3, "polys": [mapping(metal)], "ports": [{"name": "1", "ref": [0, 0], "axis": "Y", "width": wf}]}
+f, S, info = sweep(geo, eps_r=4.4, tand=0.02, sigma=5.8e7, fmin=2.1e9, fmax=2.8e9)
+```
+
+As with every 2.5D model, the substrate and the ground are infinite here. A real board of finite size shifts the
+resonance slightly, and radiation pattern and efficiency are not computed yet.
+
 ### Geometry format
 
 ```json
@@ -125,7 +147,7 @@ hertzon_mom/
   solver.py     Model, port wave fit, reduced-basis sweep, GPU/CPU LU
   io.py         geometry loader, Touchstone writer, one-call sweep
   cli.py        command line
-examples/       geometries, FEM reference data, run_examples.py
+examples/       geometries, FEM reference data, run_examples.py, patch_antenna.py
 tools/          extract_hertzon.py (Hertzon .hzn -> geometry JSON)
 tests/          pytest
 ```
