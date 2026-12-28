@@ -310,15 +310,25 @@ class Model:
                         table('totA', 'totq', slice(1, None)), 1j * w / 4, 1 / (1j * w), far_fac, self._order, self._start)
         for i in range(len(fs)):
             if self.sigma:
-                G = self.G.tocoo()
-                Z[i][G.row, G.col] += (1 + 1j) * np.sqrt(w[i] * MU0 / (2 * self.sigma)) * G.data
+                G = self.surface_impedance(w[i]).tocoo()
+                Z[i][G.row, G.col] += G.data
             if self.Lv is not None:
-                ve = np.ix_(m.via_edges, m.via_edges)
-                Z[i][ve] += 1j * w[i] * self.Lv
-                if self.Rv is not None:
-                    from scipy.special import j0
-                    c, rho, kf = self.Rv
-                    Z[i][ve] += w[i] * c * j0(w[i] / C0 * kf * rho)
+                Z[i][np.ix_(m.via_edges, m.via_edges)] += self.via_impedance(w[i])
+        return Z
+
+    def surface_impedance(self, w):
+        """Conductor loss as a sparse part of the matrix (None without)."""
+        return self.G * ((1 + 1j) * np.sqrt(w * MU0 / (2 * self.sigma))) if self.sigma else None
+
+    def via_impedance(self, w):
+        """Coupling of the via-wall strips among each other (len(via_edges) square, None without vias)."""
+        if self.Lv is None:
+            return None
+        Z = 1j * w * self.Lv
+        if self.Rv is not None:
+            from scipy.special import j0
+            c, rho, kf = self.Rv
+            Z = Z + w * c * j0(w / C0 * kf * rho)
         return Z
 
     def excitation(self):
@@ -329,8 +339,26 @@ class Model:
             V[e, k] = m.elen[e] * np.sign(m.enorm[e] @ (-p['d']))
         return V
 
-    def solve(self, f, near_fac=3.0, far_fac=8.0):
+    def choose_method(self, bytes_per_n2, method=None):
+        """'dense' or 'cbfm' (compressed and iterative, see cbfm.py), unless given: 'cbfm' from CBFM_MIN unknowns and
+        whenever the dense matrices, bytes_per_n2 * Ne^2, do not fit into the free memory."""
+        if method in ('dense', 'cbfm'):
+            return method
+        if method is not None:
+            raise ValueError("method must be 'dense', 'cbfm' or None")
+        N = self.mesh.Ne; free = _free_memory()
+        return 'cbfm' if N >= CBFM_MIN or (free and bytes_per_n2 * N * N > 0.9 * free) else 'dense'
+
+    def solve(self, f, near_fac=3.0, far_fac=8.0, method=None):
         m = self.mesh; tm = {}
+        if self.choose_method(24, method) == 'cbfm':
+            from .cbfm import CBFM
+            self._last_f = f; V = self.excitation()
+            t = time.time(); c = CBFM(self, f); tm['fill'] = time.time() - t
+            t = time.time(); X = c.solve(V); tm['solve'] = time.time() - t
+            tm['iterations'] = c.iterations; tm['refine_res'] = c.residual; tm['method'] = 'cbfm'
+            t = time.time(); S, gam = self.waves(X); tm['post'] = time.time() - t
+            return S, gam, tm, X
         t = time.time(); Z = self.assemble(f, far_fac); tm['fill'] = time.time() - t
         self._last_f = f
         V = self.excitation()
@@ -409,6 +437,10 @@ class Model:
         S = B @ np.linalg.inv(A)
         self._last_gam_w = gam_w; self._last_AB = (A, B); self._last_gams = np.array(gams)
         return S, np.array(gams)
+
+
+CBFM_MIN = 16000   # unknowns from which the compressed solver is used even when the dense matrices fit: about where a
+                   # narrow filter, its worst case, takes equally long both ways (4 cores)
 
 
 def renorm(S, zc, z0=50.0):
@@ -560,11 +592,44 @@ def _free_memory() -> float:
             return 0.0
 
 
+def _reduced_waves(model, grid, Q, Y, z0):
+    """S and line impedances at the frequencies grid from the reduced solutions Q Y[i]."""
+    P = len(model.ports); S = np.zeros((len(grid), P, P), complex); ZC = np.zeros((len(grid), P), complex); gs = None
+    MQ = [(x, Mk @ Q) for x, Mk in model.samp]                 # port samples of the basis (41, m)
+    # per-frequency joint gamma fit (as in the direct solver), warm-started from the neighbouring frequency
+    for i in range(len(grid)):
+        Si, gi = model.waves(None, data=[(x, MQk @ Y[i]) for x, MQk in MQ], gam_start=gs)
+        ZC[i] = model.port_zc(grid[i], gi)
+        S[i] = Si if z0 is None else renorm(Si, ZC[i], z0); gs = model._last_gam_w
+    return S, ZC
+
+
+class _Reduced:
+    """Galerkin model on the basis Q (N, m) of w Z X = w V, with w Z interpolated from nodes: B[l] = (w Z)_l Q."""
+    def __init__(self, Q, B, V):
+        n = range(len(B))
+        self.A = np.array([Q.conj().T @ B[l] for l in n])                       # (n, m, m)
+        self.Gm = np.array([[B[l].conj().T @ B[k] for k in n] for l in n])      # (n, n, m, m)
+        self.H = np.array([B[l].conj().T @ V for l in n])                       # (n, m, P)
+        self.QV = Q.conj().T @ V; self.vv = np.linalg.norm(V, axis=0) ** 2
+
+    def solve(self, C, om):
+        """Coefficients (ngrid, m, P) at the frequencies om with the interpolation weights C (ngrid, n), and the
+        relative residual of the worst port at each."""
+        Y = np.linalg.solve(np.einsum('gl,lij->gij', C, self.A), om[:, None, None] * self.QV[None])
+        Gr = np.einsum('gl,gk,lkij->gij', C.conj(), C, self.Gm)
+        Hr = np.einsum('gl,lip->gip', C.conj(), self.H)
+        quad = np.einsum('gip,gij,gjp->gp', Y.conj(), Gr, Y).real
+        cross = np.einsum('gip,gip->gp', Y.conj(), Hr).real * om[:, None]
+        res = np.sqrt(np.maximum(quad - 2 * cross + om[:, None] ** 2 * self.vv[None], 0)) / (om[:, None] * np.sqrt(self.vv)[None])
+        return Y, res.max(1)
+
+
 NNODES_MAX = 9   # interpolation nodes of w*Z at most (fills held at once)
 
 
 def rb_sweep(model, fmin, fmax, nnodes=None, tol=1e-4, ngrid=201, kmax=40, log=None, reuse_lu=None, gpu=None,
-             freqs=None, z0=50.0):
+             freqs=None, z0=50.0, method=None):
     """Reduced-basis frequency sweep.
 
     w*Z(w) is interpolated in frequency from nnodes Chebyshev fills (it is nearly polynomial in w).
@@ -574,7 +639,16 @@ def rb_sweep(model, fmin, fmax, nnodes=None, tol=1e-4, ngrid=201, kmax=40, log=N
     freqs: the frequencies to return (inside fmin..fmax), instead of ngrid evenly spaced ones. z0: the reference
     impedance S is renormalised to (scalar or one per port); None keeps every port referred to its own line
     impedance. The line impedances are in timings['zc'] (one row per frequency).
+
+    method: 'dense', 'cbfm' or None (automatic, Model.choose_method). 'cbfm' solves large boards with a compressed
+    matrix (cbfm.cbfm_sweep); nnodes, reuse_lu and gpu do not apply then, and timings['method'] is 'cbfm'.
     """
+    if model.choose_method(104, method) == 'cbfm':
+        from .cbfm import cbfm_sweep
+        g = np.linspace(fmin, fmax, ngrid) if freqs is None else np.asarray(freqs, float).ravel()
+        if g.min() < fmin * (1 - 1e-9) or g.max() > fmax * (1 + 1e-9):
+            raise ValueError('rb_sweep: freqs must lie inside fmin..fmax')
+        return cbfm_sweep(model, fmin, fmax, g, tol, kmax, log, z0)
     adapt = nnodes is None
     # first guess: 3 nodes up to a 1:1.6 band, else 5. The adaptive check refines 3 -> 5 -> 9 -> 17 (Chebyshev points
     # with the ends are nested: the fills and the full solutions are kept, so a low first guess costs next to nothing;
@@ -678,20 +752,10 @@ def rb_sweep(model, fmin, fmax, nnodes=None, tol=1e-4, ngrid=201, kmax=40, log=N
                     prod[key(x)] = np.hstack([B0, W @ Q[:, B0.shape[1]:]])
             B = [prod[key(x)] for x in xn]
             m_ = Q.shape[1]
-            A = np.array([Q.conj().T @ B[l] for l in range(nnodes)])          # (n, m, m)
-            Gm = np.array([[B[l].conj().T @ B[k] for k in range(nnodes)] for l in range(nnodes)])  # (n, n, m, m)
-            H = np.array([B[l].conj().T @ V for l in range(nnodes)])           # (n, m, P)
-            QV = Q.conj().T @ V
+            red = _Reduced(Q, B, V); A, QV = red.A, red.QV
             tm['proj'] += time.time() - t
             t = time.time()
-            Ar = np.einsum('gl,lij->gij', C, A)
-            Y = np.linalg.solve(Ar, om[:, None, None] * QV[None])               # (ngrid, m, P)
-            Gr = np.einsum('gl,gk,lkij->gij', C.conj(), C, Gm)
-            Hr = np.einsum('gl,lip->gip', C.conj(), H)
-            quad = np.einsum('gip,gij,gjp->gp', Y.conj(), Gr, Y).real
-            cross = np.einsum('gip,gip->gp', Y.conj(), Hr).real * om[:, None]
-            res = np.sqrt(np.maximum(quad - 2 * cross + om[:, None] ** 2 * vv[None], 0)) / (om[:, None] * np.sqrt(vv)[None])
-            err = res.max(1)
+            Y, err = red.solve(C, om)
             err[np.isin(grid, level)] = 0
             tm['greedy'] += time.time() - t
             if log: log(f'k={len(snaps)} m={m_} maxres={err.max():.2e} at {grid[err.argmax()]/1e9:.4f} GHz')
@@ -727,15 +791,7 @@ def rb_sweep(model, fmin, fmax, nnodes=None, tol=1e-4, ngrid=201, kmax=40, log=N
             return grid, S, np.concatenate([q[2] for q in parts]), tm2, err
         nnodes = 2 * nnodes - 1
     t = time.time()
-    MQ = [(x, Mk @ Q) for x, Mk in model.samp]                 # port samples of the basis (41, m)
-    dat = lambda i: [(x, MQk @ Y[i]) for x, MQk in MQ]
-    # per-frequency joint gamma fit (as in the direct solver), warm-started from the neighbouring frequency
-    S = np.zeros((ngrid, P, P), complex); gs = None; ZC = np.zeros((ngrid, P), complex)
-    for i in range(ngrid):
-        Si, gi = model.waves(None, data=dat(i), gam_start=gs)
-        ZC[i] = model.port_zc(grid[i], gi)
-        S[i] = Si if z0 is None else renorm(Si, ZC[i], z0); gs = model._last_gam_w
-    tm['zc'] = ZC
+    S, tm['zc'] = _reduced_waves(model, grid, Q, Y, z0)
     tm['waves'] += time.time() - t
     tm['gpu'] = bool(gpu); tm['N'] = int(N)
     return grid, S, np.array(snaps), tm, err
