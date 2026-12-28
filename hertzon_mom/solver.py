@@ -3,7 +3,7 @@ import json, os, time
 import numpy as np
 import scipy.linalg as sla
 from shapely.geometry import shape
-from .greens import SlabGreens, MU0, EPS0, C0
+from .greens import SlabGreens, table_grid, MU0, EPS0, C0
 from .stack import Stack, LayeredGreens, line_params
 from . import mesh as M
 from . import integrals as F
@@ -94,7 +94,7 @@ class Model:
     def __init__(self, geo, eps_r=None, tand=None, sigma=None, feed_len=None, edge_cell=None, max_cell=None, fmax=None, fmin=None,
                  gap_width=None, gap_cell=None, gap_growth=None, mesh_level='fast'):
         g = json.load(open(geo)) if isinstance(geo, str) else geo
-        self.sigma = sigma
+        self.sigma = sigma; self.fmax = fmax
         self.ports = g['ports']
         if 'stack' in g:
             self.stack = Stack(g['stack'], planes=g.get('planes', ()))
@@ -239,11 +239,18 @@ class Model:
         """Tabulated Green's functions for every layer pair at f."""
         return [self._greens_pair(f, k) for k in range(len(self.pairs))]
 
-    def _greens_pair(self, f, k):
+    def _k_table(self, fmax):
+        """Wavenumber that sets the distances of the Green's tables: at least that of the model's fmax, so that all
+        fills of a sweep use the same ones."""
+        return 2 * np.pi * max(fmax, self.fmax or 0) / C0 * np.sqrt(self.stack.er.max())
+
+    def _greens_pair(self, f, k, k_table=None):
+        k_table = k_table or self._k_table(f)
         la, lb = self.pairs[k]
         if self.legacy:
-            return SlabGreens(f, self.er, self.tand, self.h, self.rmax)
-        return LayeredGreens(self.stack, f, self.layer_if[la], self.layer_if[lb], self.rmax, images=self._images[k])
+            return SlabGreens(f, self.er, self.tand, self.h, self.rmax, k_table=k_table)
+        return LayeredGreens(self.stack, f, self.layer_if[la], self.layer_if[lb], self.rmax, images=self._images[k],
+                             k_table=k_table)
 
     def port_zc(self, f, gam):
         """Line impedance of each port's feed line. Single layer: closed-form microstrip (frequency independent).
@@ -287,17 +294,18 @@ class Model:
         """Z at several frequencies, (len(fs), Ne, Ne): the pairs of triangles are visited once for all of them."""
         from concurrent.futures import ThreadPoolExecutor
         m = self.mesh; fs = [float(f) for f in fs]; nl = len(self.pairs)
-        jobs = [(f, k) for f in fs for k in range(nl)]
+        kt = self._k_table(max(fs)); jobs = [(f, k, kt) for f in fs for k in range(nl)]
         with ThreadPoolExecutor(max(1, min(len(jobs), F.nb.get_num_threads()))) as ex:
             gs = list(ex.map(lambda a: self._greens_pair(*a), jobs))
-        r = gs[0].tab_rho[1:]; lr0 = np.log(r[0]); dlr = np.log(r[-1] / r[0]) / (len(r) - 1)
+        r, n = table_grid(kt, self.rmax)
+        grid = (np.log(r[0]), np.log(r[1] / r[0]), n, r[n - 1], r[-1] - r[-2])
 
         def table(A, q, sel):                                      # (npair, [ntab,] nf, 2)
             t = np.array([[[getattr(gs[i * nl + k], a)[sel] for a in (A, q)] for i in range(len(fs))] for k in range(nl)])
             return np.ascontiguousarray(np.moveaxis(t, -1, 1) if t.ndim == 4 else t)
         w = 2 * np.pi * np.array(fs)
         Z = F.fill_many(self.P, m.area, m.cent, m.diam, m.tedge, m.tsign.astype(float), m.elen, m.Ne,
-                        F.Q7, F.W7, F.Q3, F.W3, self.ptr, self.qidx, self.PAn, self.PQn, m.lay, self.pid, lr0, dlr,
+                        F.Q7, F.W7, F.Q3, F.W3, self.ptr, self.qidx, self.PAn, self.PQn, m.lay, self.pid, grid,
                         table('remA', 'remq', slice(1, None)), table('remA', 'remq', 0),
                         table('totA', 'totq', slice(1, None)), 1j * w / 4, 1 / (1j * w), far_fac, self._order, self._start)
         for i in range(len(fs)):
