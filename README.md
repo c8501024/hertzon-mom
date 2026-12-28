@@ -54,6 +54,13 @@ filters, couplers and feed networks with full electromagnetic coupling in second
   the matrix is factorised as L·Lᵀ (half the work of an LU, which remains the fallback).
 - **Single-precision factorisation with double-precision refinement,** on the GPU (CuPy, LU) when available,
   otherwise on the CPU.
+- **Large boards** (`hertzon_mom.cbfm`): above 16,000 unknowns, or when the dense matrices do not fit into the free
+  memory, the coupling of distant parts is compressed (adaptive cross approximation) and the system is solved
+  iteratively with characteristic basis functions (CBFM) as preconditioner, with vias, several layers and a fast
+  sweep. The result is that of the full matrix. An array of 32 patches (39,819 unknowns, 25 GB as a dense matrix)
+  takes 38 s and 3 GB per frequency on 4 cores, 96 patches (118,262 unknowns) 272 s and 12.5 GB. `method='dense'` or
+  `'cbfm'` in `Model.solve` and `rb_sweep` overrides the choice. The method follows
+  [OpenCBFM](https://github.com/RobMaaskant/CAESAR-OpenCBFM) by Rob Maaskant (MIT, `LICENSE-OpenCBFM.txt`).
 - **Two mesh levels:**
   - `fast`: the default cells.
   - `accurate`: extra refinement along copper edges that face a slot narrower than 3 h. This reaches the
