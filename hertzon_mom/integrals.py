@@ -146,10 +146,15 @@ def color_triangles(tedge, Ne, threads):
 
 
 @nb.njit(cache=True)
-def _lookup(tab, lr0, dlr, ntab, r2, zero, g):
+def _lookup(tab, grid, ntab, r2, zero, g):
     """g[0] (vector) and g[1] (scalar potential) at every frequency at the distance sqrt(r2): tab (ntab, nf, 2), linear
-    over log rho."""
-    x = (0.5 * np.log(r2) - lr0) / dlr if r2 > 0 else -1.0
+    between the distances of greens.table_grid. grid: log of the first distance, logarithmic step, number of
+    logarithmic distances, the last of them, even step beyond it."""
+    lr0, dlr, nlog, rs, dr = grid
+    if r2 > rs * rs and nlog < ntab:
+        x = nlog - 1 + (np.sqrt(r2) - rs) / dr
+    else:
+        x = (0.5 * np.log(r2) - lr0) / dlr if r2 > 0 else -1.0
     if x <= 0:
         for f in range(g.shape[1]):
             g[0, f] = zero[f, 0]; g[1, f] = zero[f, 1]
@@ -162,7 +167,7 @@ def _lookup(tab, lr0, dlr, ntab, r2, zero, g):
 
 @nb.njit(parallel=True, cache=True)
 def fill_many(P, area, cent, diam, tedge, tsign, elen, Ne, q7, w7, q3, w3, ptr, qidx, PAn, PQn, lay, pid,
-              lr0, dlr, rem, rem0, tot, cA, cq, far_fac, order, start):
+              grid, rem, rem0, tot, cA, cq, far_fac, order, start):
     """Z at nf frequencies in one pass over the triangle pairs p <= q (nf, Ne, Ne), exactly symmetric.
 
     The geometry of a pair (distances, table positions, test and basis functions) is the same at every frequency, so
@@ -204,7 +209,7 @@ def fill_many(P, area, cent, diam, tedge, tsign, elen, Ne, q7, w7, q3, w3, ptr, 
                     s = far_fac * max(diam[p], diam[q])
                     if dc > s * s:
                         # centroid rule: one distance for the whole pair
-                        _lookup(tot[pr], lr0, dlr, ntab, dc, none, g)
+                        _lookup(tot[pr], grid, ntab, dc, none, g)
                         for i in range(3):
                             mm = tedge[p, i]
                             if mm < 0:
@@ -227,7 +232,7 @@ def fill_many(P, area, cent, diam, tedge, tsign, elen, Ne, q7, w7, q3, w3, ptr, 
                 for k in range(n1):
                     for l in range(n2):
                         dx = pp[k, 0] - pq[l, 0]; dy = pp[k, 1] - pq[l, 1]
-                        _lookup(tab, lr0, dlr, ntab, dx * dx + dy * dy, zero, g)
+                        _lookup(tab, grid, ntab, dx * dx + dy * dy, zero, g)
                         ww = wq[k] * wq[l] * area[p] * area[q]
                         for f in range(nf):
                             PQ[f] += ww * g[1, f]

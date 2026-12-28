@@ -197,7 +197,7 @@ class Stack:
 class LayeredGreens:
     """Tabulated Green's functions for one pair of metal interfaces (observer o, source s) at frequency f."""
 
-    def __init__(self, stack, f, o, s, rho_max, images=None):
+    def __init__(self, stack, f, o, s, rho_max, images=None, k_table=None):
         self.stack, self.f, self.o, self.s = stack, f, o, s
         self.w = 2 * np.pi * f; self.k0 = self.w / C0
         zo, zs = stack.z[o], stack.z[s]
@@ -207,7 +207,7 @@ class LayeredGreens:
         self.a_d = self._ad; self.a_c = MU0 * 2 * self._ac / (4 * np.pi)
         self.q_d = self._sd; self.q_c = 2 * self._sc / (4 * np.pi * EPS0)
         self.dz = abs(zo - zs)
-        self._tabulate(rho_max)
+        self._tabulate(rho_max, k_table)
 
     def _spec(self, kr):
         st = self.stack; k0 = self.k0
@@ -226,20 +226,11 @@ class LayeredGreens:
         A, q = sommerfeld(self._spec, rho, self.k0, 1.2 * kmaxr + 0.5 * self.k0, 60 * kmaxr, Kglob)
         return A * MU0 / (2 * np.pi), q / (2 * np.pi * EPS0)
 
-    def _tabulate(self, rho_max):
-        rho_max = rho_max * 1.05 + 1e-4
-        rc = np.concatenate([[0.0], np.geomspace(1e-6, rho_max, 160)])
-        RA, Rq = self._remainder(rc)
-        self.tab_rho = np.concatenate([[0.0], np.geomspace(1e-7, rho_max, 3000)])
-        from scipy.interpolate import CubicSpline
-        self.remA = CubicSpline(rc, RA)(self.tab_rho); self.remq = CubicSpline(rc, Rq)(self.tab_rho)
-        r = self.tab_rho[:, None]
-        qsA = np.sum(self.a_c / np.sqrt(r ** 2 + self.a_d ** 2 + 1e-300), axis=1)
-        qsq = np.sum(self.q_c / np.sqrt(r ** 2 + self.q_d ** 2 + 1e-300), axis=1)
-        self.totA = qsA + self.remA; self.totq = qsq + self.remq
+    def _tabulate(self, rho_max, k_table=None):
+        from .greens import tabulate
+        tabulate(self, self.k0 * np.sqrt(self.stack.er.max()), rho_max, k_table)
         if self.dz == 0:
             self.totA[0] = self.remA[0]; self.totq[0] = self.remq[0]
-        self._rc, self._RA, self._Rq = rc, RA, Rq
 
     def total(self, rho):
         r = np.asarray(rho)
