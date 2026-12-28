@@ -8,6 +8,7 @@ def load_geometry(path_or_dict):
 
     Each port: {'name', 'ref': [x, y] at the board edge (m), 'axis': 'X' or 'Y', 'width': line width (m)}.
     Optional 'vias': [{'x', 'y', 'r' (m), 'n' (polygon sides, default 8)}], plated holes to the ground plane.
+    With 'board', the outline, and 'ground', the metal on the bottom, it is a board of finite size: see BoardModel.
     """
     g = json.load(open(path_or_dict)) if not isinstance(path_or_dict, dict) else dict(path_or_dict)
     if 'h' not in g and 'h_mm' in g:      # early files stored metres under this key
@@ -20,9 +21,16 @@ def sweep(geometry, eps_r, tand, fmin, fmax, sigma=None, mesh_level='fast', npoi
 
     mesh_level: 'fast' (default cells) or 'accurate' (extra refinement along narrow slots between conductors).
     Returns (f, S, info) with S of shape (npoints, P, P).
+    A geometry with the outline of the board under 'board' is solved with BoardModel, the board ends there.
     """
+    geometry = load_geometry(geometry)
+    if 'board' in geometry:
+        from .boardmodel import BoardModel
+        m = BoardModel(geometry, eps_r, tand, sigma=sigma, fmax=fmax, mesh_level=mesh_level)
+        r = m.sweep(np.linspace(fmin, fmax, npoints), power=False, log=log)
+        return r.f, r.s, {'unknowns': r.unknowns, 'full_solves': sum(b.steps for b in r.boards), 'model': m, 'result': r}
     from .solver import Model, rb_sweep
-    m = Model(load_geometry(geometry), eps_r, tand, sigma=sigma, fmin=fmin, fmax=fmax, mesh_level=mesh_level)
+    m = Model(geometry, eps_r, tand, sigma=sigma, fmin=fmin, fmax=fmax, mesh_level=mesh_level)
     f, S, snaps, tm, err = rb_sweep(m, fmin, fmax, tol=tol, ngrid=npoints, gpu=gpu, log=log)
     info = {'unknowns': int(m.mesh.Ne), 'full_solves': len(snaps), 'snapshot_freqs': snaps,
             'timings': {k: v for k, v in tm.items() if not isinstance(v, list)}, 'model': m}
