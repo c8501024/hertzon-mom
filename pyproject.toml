@@ -4,15 +4,15 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "hertzon-mom"
-version = "0.1.0"
+version = "0.2.0"
 description = "2.5D method-of-moments solver for planar circuits and antennas on layered substrates"
 readme = "README.md"
 license = {text = "GPL-2.0-or-later"}
 requires-python = ">=3.10"
 dependencies = [
-    "numpy>=1.26",
+    "numpy>=2.0",
     "scipy>=1.11",
-    "numba>=0.59",
+    "numba>=0.60",
     "threadpoolctl>=3.1",
     "shapely>=2.0",
     "gmsh>=4.11,<5",   # gmsh 5 changed defaults that the mesher relies on; pinned below 5 for now

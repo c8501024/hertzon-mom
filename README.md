@@ -5,13 +5,31 @@ It is meant to fill the gap in [Hertzon](https://github.com/c8501024/hertzon) be
 (analytic models, milliseconds) and 3D FEM (whole structures, minutes). It computes planar layouts such as
 filters, couplers and feed networks with full electromagnetic coupling in seconds.
 
-> **Status: 0.1, experimental.** Several metal layers, ground planes (stripline), vias, lumped edge ports,
-> far field and surface currents, validated against Hertzon's 3D FEM. Hertzon uses it for its experimental
-> solution type "Planar MoM": a 3D design of a layered board is solved with this package.
+> **Status: 0.2, experimental.** Several metal layers, ground planes (stripline), vias, lumped edge ports,
+> far field and surface currents, and since 0.2 boards of finite size, validated against Hertzon's 3D FEM. Hertzon
+> uses it for its experimental solution type "Planar MoM": a 3D design of a layered board is solved with this package.
+
+There are two solvers:
+
+| | `Model` | `BoardModel` |
+|---|---|---|
+| Substrate and ground | infinite | end at the edge of the board, any outline |
+| Layers | several, with inner ground planes | one, metal on both faces |
+| Good for | filters, couplers, feed networks, multilayer boards, large arrays | small boards, antennas at the board edge, ground planes of any shape or none |
+| Ports | feed line with its own impedance | lumped, from the ground to the line or across a gap |
 
 ![Hairpin filter, MoM against 3D FEM](docs/img/hairpin_accurate.png)
 
+*A filter with the infinite model.*
+
+![Patch and inverted-F antenna on small boards, MoM against 3D FEM](docs/img/finite_board.png)
+
+*Two antennas on small boards, whose edge matters.*
+
 ## What it does
+
+[Boards that end at their edge](#boards-that-end-at-their-edge) have their own section; this list is about the
+infinite model.
 
 - **Exact layered-medium Green's functions** for a stack of dielectric layers on a ground plane, with complex
   permittivity and metal on any interface. Further solid ground planes can sit on any interface: a top plane
@@ -125,8 +143,48 @@ geo = {"h": 1.6e-3, "polys": [mapping(metal)], "ports": [{"name": "1", "ref": [0
 f, S, info = sweep(geo, eps_r=4.4, tand=0.02, sigma=5.8e7, fmin=2.1e9, fmax=2.8e9)
 ```
 
-As with every 2.5D model, the substrate and the ground are infinite here. A real board of finite size shifts the
-resonance slightly, radiates into the lower half space and changes the pattern near the horizon.
+The substrate and the ground are infinite here. A real board of finite size shifts the resonance, radiates into the
+lower half space and changes the pattern near the horizon: `BoardModel` computes that, see the next section.
+
+## Boards that end at their edge
+
+`BoardModel` solves metal on the two faces of a dielectric board of any outline, with a ground that is as large as it is
+drawn, or none at all: antennas on small boards, inverted-F antennas beside the ground, lines over slots. The metal may
+also be larger than the dielectric.
+
+```python
+import numpy as np
+from shapely.geometry import box
+from hertzon_mom import BoardModel
+
+board = box(0, 0, 30e-3, 45e-3)
+ground = box(0, 0, 30e-3, 40e-3)                       # the antenna sits beside the ground, 1 mm from the edge
+arm = box(8.1e-3, 43.2e-3, 29e-3, 44e-3)
+short = box(8.1e-3, 40e-3, 8.9e-3, 44e-3)
+feed = box(10.9e-3, 40.5e-3, 11.7e-3, 43.2e-3)
+geo = dict(h=1.6e-3, board=board, polys=[ground, arm, short, feed],
+           ports=[dict(name="1", ref=[11.3e-3, 40e-3], dir=[0, 1], width=0.8e-3, gap=0.5e-3)])
+
+r = BoardModel(geo, eps_r=4.4, tand=0.02, sigma=5.8e7).sweep(np.linspace(2e9, 3e9, 201))
+k = abs(r.s[:, 0, 0]).argmin()
+print(r.f[k], r.balance["radiated"][k, 0], r.balance["copper"][k, 0], r.balance["substrate"][k, 0])
+print(r.antenna_parameters(k)["max_gain_dBi"])
+r.currents(k, port=0)                                  # current density on the triangles
+r.far_field(k, theta=np.radians([0, 90]), phi=0.0)     # E_theta, E_phi times the distance for 1 W
+```
+
+`python examples/finite_board.py` computes the two antennas of the picture above and compares them with 3D FEM.
+
+**How it works.** The Green's functions are those of the infinite slab without a ground plane, so the ground is a sheet
+of metal like any other and may have any shape. Around the board, a ring of polarisation currents cancels the slab that
+goes on there, which leaves a board that ends at its edge. Only the metal and the ring carry unknowns: there is no mesh
+in the substrate or in the air. The matrix is filled at three frequencies in one pass (f · Z(f) is quadratic in between),
+and one factorisation in single precision serves the whole band as preconditioner of a reduced basis. A band is about
+0.8 GHz wide on a board of 40 mm and 0.5 GHz on one of 100 mm; wider sweeps are split.
+
+**Power balance.** `r.balance` has the parts of the offered power that are radiated, lost in copper, lost in the
+substrate, reflected and passed to other ports. The radiated power comes from the far field of all currents including the
+polarisation of the board, the copper loss from the currents with their growth towards the metal edges.
 
 ### Geometry format
 
@@ -141,13 +199,54 @@ Single layer:
 }
 ```
 
-All lengths are in metres, and the polygons are GeoJSON. A port sits on the board edge at `ref`. `axis` is the
+All lengths are in metres, and the polygons are GeoJSON (in Python also shapely objects). A port sits on the board edge at `ref`. `axis` is the
 direction of the line, and `width` is the line width. An optional `"dir": [dx, dy]` (any direction in the plane) gives the
 outward direction of the port explicitly, for a port that is not on the outer edge of the layout. The solver adds a feed line outside the board, and the
 reference plane stays at `ref`. `tools/extract_hertzon.py` converts a planar Hertzon design (`.hzn`) into this
 format.
 
+With an outline `"board"` the dictionary describes a board of finite size, and `sweep` and the command line solve it with
+`BoardModel`:
+
+```json
+{
+  "h": 0.0016,
+  "board": { "type": "Polygon", "coordinates": [[[x, y], ...]] },
+  "polys": [ ... ],
+  "ground": [ ... ],
+  "vias": [ { "x": 0.015, "y": 0.012, "r": 0.0002 } ],
+  "ports": [ { "name": "1", "ref": [x, y], "width": 0.003, "dir": [0, -1] },
+             { "name": "2", "ref": [x, y], "width": 0.0008, "dir": [0, 1], "gap": 0.0005, "layer": "top" } ]
+}
+```
+
+`polys` is the metal on top, `ground` the metal on the bottom. A port without `gap` goes from the ground up to the line on
+top at `ref`, the middle of the end of the line; `dir` points out of the line. A port with `gap` lies in the metal of
+one face: `ref` is the middle of its edge on the reference side and `dir` points across the gap to the driven metal. Vias
+connect the two faces.
+
 ## Validation against 3D FEM
+
+### Boards of finite size
+
+Antennas on 1.6 mm FR4 (ε_r 4.4, tan δ 0.02) with a lumped port, 201 frequencies including the power balance, on four
+cores of a cloud computer. The ground covers the whole board under the patches and ends beside the inverted-F antenna.
+FEM time and efficiency belong to an adaptive solution with ΔS = 0.02. S11 is compared with meshes refined beyond that,
+in the third row with the adaptive solution itself:
+
+| Antenna | Unknowns | Time, MoM / FEM | Resonance, MoM / FEM | Largest difference of S11 | Radiation efficiency at 2.45 GHz, MoM / FEM |
+|---|---|---|---|---|---|
+| Patch, board 40 × 40 mm | 2,378 | 0.5 / 44 s | 2.440 / 2.436 GHz | 0.07 | 53.9 / 54.1 % |
+| Patch, board 60 × 60 mm | 2,129 | 0.5 / 69 s | 2.475 / 2.470 GHz | 0.06 | 47.1 / 48.4 % |
+| Patch, substrate 40 × 40 mm on a ground of 60 × 60 mm | 2,561 | 0.6 / 92 s | 2.475 / 2.470 GHz | 0.08 | 48.3 / 49.7 % |
+| Inverted-F antenna 1 mm from the edge of 30 × 45 mm | 1,111 | 0.3 / 38 s | 2.380 / 2.390 GHz | 0.09 | 89.0 / 89.4 % |
+
+With an infinite board the resonance of the first patch comes out at 2.478 GHz. The far field of
+all four antennas, E_θ and E_φ, lies within 2 % of its peak from that of the FEM in every direction, also below the board and
+along it. The conductor loss of microstrip lines, strip and ground together, is 3 to 12 % above the exact static solution
+(four lines on substrates of 0.25 to 1.6 mm).
+
+### Infinite model
 
 The benchmark is three layouts from the Hertzon examples. The reference is Hertzon's adaptive 3D FEM with
 the same materials, with the finest reference that fits in memory for the hairpin. Full sweep with 201 points, run
@@ -190,7 +289,7 @@ via radiation term the MoM kept 0.96.
 Against a direct solve at every frequency, the reduced-basis sweep agrees to better than 1e-3 in S
 (`tests/test_sweep.py`).
 
-### GPU
+### GPU (infinite model)
 
 On a Threadripper PRO 5965WX (24 cores) with an RTX 2080 Ti:
 
@@ -204,6 +303,17 @@ Below about 5,000 unknowns the GPU gains little, because filling the matrix domi
 
 ## Limitations
 
+Boards of finite size (`BoardModel`):
+
+- One substrate layer with metal on its two faces. The substrate must be thin compared with the wavelength.
+- Ports are lumped, without a feed line that is taken out of the result. Vias are ideal conductors.
+- S11 of the antennas above is within 0.09 of the FEM over the whole band, resonances within 0.5 %. `mesh_level="accurate"`
+  changes S11 by about 0.02. Without loss, the radiated power is within 1 % of the accepted power.
+- The matrix is solved in single precision: below about 10 MHz the S-parameters are off by up to 1 %.
+- Memory grows with N²: 5,000 unknowns need 0.9 GB.
+
+Infinite model (`Model`):
+
 - Ground planes are solid and unbroken. A port line can run over any of them, but not over a finite, meshed
   copper area that ends at the board edge. A via cannot pass through a solid plane; vias of one model must sit
   in the same compartment between two planes.
@@ -216,8 +326,8 @@ Below about 5,000 unknowns the GPU gains little, because filling the matrix domi
   extra loss (tan delta at least 0.002) against the periodic copies of the FFT, and via currents are left out.
 - The far field includes the horizontal copper currents only. The vertical via currents are left out, which is
   a small error for thin substrates.
-- The substrate and the ground plane are laterally infinite. Antennas at the board edge and finite ground planes
-  are therefore outside the model.
+- The substrate and the ground plane are laterally infinite. For antennas at the board edge and finite ground planes use
+  `BoardModel`.
 - Enclosures and dielectric bodies outside the layer stack cannot be modelled. Use 3D FEM for those.
 - Ports are lumped edge ports with a fixed 50 Ω renormalisation via the closed-form line impedance.
 - Memory grows with N². Five interpolation matrices are kept in RAM, so 13,000 unknowns need about 20 GB.
@@ -236,13 +346,18 @@ hertzon_mom/
   currents.py   surface current density, via currents, plot and VTK export
   nearfield.py  E and H fields in and above the board (spectral domain, FFT)
   io.py         geometry loader, Touchstone writer, one-call sweep
+  boardmodel.py BoardModel: boards of finite size, sweep, power balance, currents, far field
+  boardmesh.py  their mesh: rows along the metal edges, ring around the board, ports and vias
+  board.py      their solver: Green's functions of the slab, matrix, reduced basis, radiated power, losses
+  boardfill.py  their matrix fill (numba)
+  simd.py       vector types, pointers and atomic counters for numba
   cli.py        command line
-examples/       geometries, FEM reference data, run_examples.py, patch_antenna.py
+examples/       geometries, FEM reference data, run_examples.py, patch_antenna.py, finite_board.py
 tools/          extract_hertzon.py (Hertzon .hzn -> geometry JSON)
 tests/          pytest
 ```
 
-Run the tests with `pytest`. They take about 25 s.
+Run the tests with `pytest`. They take about three minutes.
 
 ## License
 
