@@ -23,7 +23,7 @@ def main(argv=None):
                        npoints=a.points, gpu=gpu, log=print)
     out = a.out or a.geometry.rsplit('.', 1)[0] + f'.s{S.shape[1]}p'
     write_touchstone(out, f, S)
-    print(f"{info['unknowns']} unknowns, {info['full_solves']} full solves, {time.time() - t:.1f} s -> {out}")
+    print(f"{info['unknowns']} unknowns, {time.time() - t:.1f} s -> {out}")
 
 
 if __name__ == '__main__':

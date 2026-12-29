@@ -19,6 +19,32 @@ from .integrals import Q7, W7
 C0 = 1 / np.sqrt(MU0 * EPS0); ETA0 = np.sqrt(MU0 / EPS0)
 
 
+def plane_waves(pts, q, k):
+    """sum_m q[m] exp(j k . pts[m]) for wave vectors k (G, 2) and every column of q (M, C): (G, C).
+
+    The sum is a smooth function of k, all the smoother the smaller the board: it is computed on a grid of few
+    Chebyshev nodes in kx and ky, where it is a product of two matrices, and interpolated (error below 1e-10)."""
+    q = np.asarray(q, complex)
+    if not len(k) or not len(pts):
+        return np.zeros((len(k), q.shape[1]), complex)
+    mid = (pts.min(0) + pts.max(0)) / 2; r = pts - mid
+    top = abs(k).max(0); z = top * abs(r).max(0); n = (z + 5 * np.cbrt(z)).astype(int) + 9
+    if 30 * len(k) < n.sum() + n.prod() / 30:                       # few directions: one by one
+        nodes, L = [k[:, 0], k[:, 1]], None
+    else:
+        t = [np.cos(np.pi * (np.arange(i) + 0.5) / i) for i in n]; nodes = [a * b for a, b in zip(top, t)]
+        # Lagrange polynomials of the nodes at k, by their Chebyshev series
+        L = [np.polynomial.chebyshev.chebvander(k[:, d] / max(top[d], 1e-300), n[d] - 1)
+             @ (np.polynomial.chebyshev.chebvander(t[d], n[d] - 1).T * np.r_[1, np.full(n[d] - 1, 2.0)][:, None] / n[d])
+             for d in (0, 1)]
+    out = np.zeros((len(k), q.shape[1]), complex)
+    for a in range(0, len(r), 32768):
+        s = slice(a, a + 32768); ex, ey = (np.exp(1j * np.outer(nodes[d], r[s, d])) for d in (0, 1))
+        for c in range(q.shape[1]):
+            out[:, c] += (ex * ey) @ q[s, c] if L is None else ((L[0] @ ((ex * q[s, c]) @ ey.T)) * L[1]).sum(1)
+    return out * np.exp(1j * (k @ mid))[:, None]
+
+
 def _current_samples(model, X, layer=0):
     """Quadrature points (M,2), weights (M,) and current density (M,2) of the RWG solution X (Ne,) on the board
     of metal layer ``layer``."""
@@ -73,8 +99,7 @@ def far_field_from_samples(stack, samples, f, theta, phi):
     et = np.zeros(kx.shape, complex); ep = np.zeros(kx.shape, complex)
     for smp in samples:
         pts, w, J = smp['pts'], smp['w'], smp['J']
-        ph_ = np.exp(1j * (np.outer(kx, pts[:, 0]) + np.outer(ky, pts[:, 1])))
-        Jx = ph_ @ (w * J[:, 0]); Jy = ph_ @ (w * J[:, 1])
+        Jx, Jy = plane_waves(pts, w[:, None] * J, np.c_[kx, ky]).T
         Ju = Jx * cp + Jy * sp; Jv = -Jx * sp + Jy * cp
         with np.errstate(divide='ignore', invalid='ignore'):
             vh, ve = stack.tl_voltages(k0 * st_ + 0j, k0, stack.N, smp['interface'])
@@ -89,8 +114,7 @@ def far_field_from_currents(pts, w, J, f, eps_r, tand, h, theta, phi):
     k0 = 2 * np.pi * f / C0; er = eps_r * (1 - 1j * tand)
     T, F = np.meshgrid(theta, phi, indexing='ij')
     kx = (k0 * np.sin(T) * np.cos(F)).ravel(); ky = (k0 * np.sin(T) * np.sin(F)).ravel()
-    ph = np.exp(1j * (np.outer(kx, pts[:, 0]) + np.outer(ky, pts[:, 1])))   # (G, M)
-    Jx = ph @ (w * J[:, 0]); Jy = ph @ (w * J[:, 1])
+    Jx, Jy = plane_waves(pts, w[:, None] * J, np.c_[kx, ky]).T
     st, ct = np.sin(T).ravel(), np.cos(T).ravel(); cp, sp = np.cos(F).ravel(), np.sin(F).ravel()
     Ju = Jx * cp + Jy * sp; Jv = -Jx * sp + Jy * cp
     k0z = k0 * ct; k1z = k0 * np.sqrt(er - st ** 2 + 0j); w_ = 2 * np.pi * f

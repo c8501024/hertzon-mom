@@ -1,5 +1,6 @@
 """Model set-up, port extraction and frequency sweeps: geometry JSON -> S-parameters at the port reference planes."""
 import json, os, time
+from concurrent.futures import ThreadPoolExecutor
 import numpy as np
 import scipy.linalg as sla
 from shapely.geometry import shape
@@ -270,20 +271,19 @@ class Model:
             hp = self.stack.z[li] - self.stack.z[self.stack.plane_below(li)]
             w = p['width']; mg = max(3 * w, 6 * hp); sg = self.feed_len - 0.4 * w
             s = np.linspace(mg, sg - mg, 41); u = (np.arange(60) + 0.5) / 60 - 0.5
-            rows, cols, vals = [], [], []
+            along = (Pn - np.asarray(p['ref'], float)) @ p['d']; rows, cols, vals = [], [], []
             for a, si in enumerate(s):
-                pts = np.array(p['ref'])[None, :] + p['d'][None, :] * si + p['t'][None, :] * (u[:, None] * w)
-                for r in pts:
-                    d = Pn - r
-                    c0 = d[:, 1, 0] * d[:, 2, 1] - d[:, 1, 1] * d[:, 2, 0]
-                    c1 = d[:, 2, 0] * d[:, 0, 1] - d[:, 2, 1] * d[:, 0, 0]
-                    c2 = d[:, 0, 0] * d[:, 1, 1] - d[:, 0, 1] * d[:, 1, 0]
-                    tl = np.where((c0 >= -1e-18) & (c1 >= -1e-18) & (c2 >= -1e-18))[0][0]; t = on[tl]
-                    for i in range(3):
-                        e = m.tedge[t, i]
-                        if e < 0: continue
-                        fvec = m.tsign[t, i] * m.elen[e] / (2 * m.area[t]) * (r - Pn[tl, i])
-                        rows.append(a); cols.append(e); vals.append(fvec @ (-p['d']) * w / 60)
+                r = np.array(p['ref']) + p['d'] * si + p['t'] * (u[:, None] * w)                      # (60, 2)
+                near = np.flatnonzero((along.min(1) <= si + 1e-9) & (along.max(1) >= si - 1e-9))        # triangles at this cut
+                d = Pn[near] - r[:, None, None]                                                    # (60, triangles, 3, 2)
+                c = d[:, :, [1, 2, 0], 0] * d[:, :, [2, 0, 1], 1] - d[:, :, [1, 2, 0], 1] * d[:, :, [2, 0, 1], 0]
+                inside = (c >= -1e-18).all(2)
+                if not inside.any(1).all():
+                    raise ValueError('a cut through the feed line of a port is not on the metal')
+                tl = near[inside.argmax(1)]; t = on[tl]; e = m.tedge[t]; g = m.tsign[t] * m.elen[e] / (2 * m.area[t])[:, None]
+                v = -((r[:, None] - Pn[tl]) @ p['d']) * g * w / 60; ok = e >= 0
+                rows += [np.full(ok.sum(), a)]; cols += [e[ok]]; vals += [v[ok]]
+            rows, cols, vals = map(np.concatenate, (rows, cols, vals))
             self.samp.append((-s, csr_matrix((vals, (rows, cols)), shape=(len(s), m.Ne))))
 
     def assemble(self, f, far_fac=8.0):
@@ -292,7 +292,6 @@ class Model:
 
     def assemble_many(self, fs, far_fac=8.0):
         """Z at several frequencies, (len(fs), Ne, Ne): the pairs of triangles are visited once for all of them."""
-        from concurrent.futures import ThreadPoolExecutor
         m = self.mesh; fs = [float(f) for f in fs]; nl = len(self.pairs)
         kt = self._k_table(max(fs)); jobs = [(f, k, kt) for f in fs for k in range(nl)]
         with ThreadPoolExecutor(max(1, min(len(jobs), F.nb.get_num_threads()))) as ex:
@@ -315,6 +314,41 @@ class Model:
             if self.Lv is not None:
                 Z[i][np.ix_(m.via_edges, m.via_edges)] += self.via_impedance(w[i])
         return Z
+
+    def assemble_series(self, fs, C, far_fac=8.0):
+        """The sums over l of C[k, l] w_l Z(w_l) for every row k of C (at least two), in one pass: the first one as
+        real and imaginary part in double precision (Ne, Ne, 2), the others in single precision, their real parts,
+        then their imaginary parts (Ne, Ne, 2 (len(C) - 1))."""
+        m = self.mesh; fs = np.asarray(fs, float); nl = len(self.pairs); w = 2 * np.pi * fs; n = len(C)
+        kt = self._k_table(fs.max()); jobs = [(f, k, kt) for f in fs for k in range(nl)]
+        with ThreadPoolExecutor(max(1, min(len(jobs), F.nb.get_num_threads()))) as ex:
+            gs = list(ex.map(lambda a: self._greens_pair(*a), jobs))
+        r, nlog = table_grid(kt, self.rmax); grid = (np.log(r[0]), np.log(r[1] / r[0]), nlog, r[nlog - 1], r[-1] - r[-2])
+        cA, cq = C * (0.25j * w ** 2), C * (-1j + 0 * w)            # w Z = j w^2 / 4 (vector) - j (scalar potential)
+        split = lambda z: np.concatenate([z[..., :1].real, z[..., :1].imag, z[..., 1:].real, z[..., 1:].imag], -1)
+
+        def table(A, q, s):                                         # (npair, [ntab,] 2, 2 n)
+            t = [split(np.stack([np.moveaxis([getattr(gs[i * nl + k], a)[s] for i in range(len(fs))], 0, -1) @ c.T
+                                 for a, c in ((A, cA), (q, cq))], -2)) for k in range(nl)]
+            return np.ascontiguousarray(t)
+        near = lambda c: np.stack([split(c), split(1j * c)], 1)     # factors of a real and of an imaginary part
+        Z0, Z1 = np.empty((m.Ne, m.Ne, 2)), np.empty((m.Ne, m.Ne, 2 * n - 2), np.float32)
+        F.fill_series(Z0, Z1, self.P, m.area, m.cent, m.diam, m.tedge, m.tsign * m.elen[np.maximum(m.tedge, 0)], F.Q7, F.W7,
+                      F.Q3, F.W3, self.ptr, self.qidx, self.PAn, self.PQn, m.lay, self.pid, grid,
+                      table('remA', 'remq', slice(1, None)), table('remA', 'remq', 0), table('totA', 'totq', slice(1, None)),
+                      near(cA.sum(1)), near(cq.sum(1)), far_fac, self._order, self._start)
+
+        def add(at, values):                                        # values (n, ...): what the sums get at the entries at
+            for k, v in enumerate(values):
+                for part, z in enumerate((v.real, v.imag)):
+                    if k == 0: Z0[at + (part,)] += z
+                    else: Z1[at + (k - 1 + part * (n - 1),)] += z
+        if self.sigma:
+            G = self.G.tocoo(); z = np.sqrt(w * MU0 / (2 * self.sigma)) * (1 + 1j)
+            add((G.row, G.col), (C @ (w * z))[:, None] * G.data)
+        if self.Lv is not None:
+            add(np.ix_(m.via_edges, m.via_edges), np.tensordot(C * w, [self.via_impedance(x) for x in w], 1))
+        return Z0, Z1
 
     def surface_impedance(self, w):
         """Conductor loss as a sparse part of the matrix (None without)."""
@@ -388,8 +422,11 @@ class Model:
         Jn = np.einsum('mik,i->mk', J, -p['d'])
         return Jn.mean(0) * w
 
-    def waves(self, X, fmin_window=None, gam_given=None, data=None, gam_start=None):
+    def waves(self, X, fmin_window=None, gam_given=None, data=None, gam_start=None, f=None):
+        """S and propagation constants on the feed lines from the delta-gap solution X. f: its frequency, for port_drive,
+        when X does not come from the last solve (currents that rb_sweep returned)."""
         from scipy.optimize import minimize
+        if f is not None: self._last_f = f
         npt = len(self.ports); A = np.zeros((npt, npt), complex); B = np.zeros((npt, npt), complex)
         if data is None: data = [(x, Mk @ X) for x, Mk in self.samp]
         def resid(gam, x, I):
@@ -578,14 +615,6 @@ class _Direct:
         return sla.lu_solve(self.lu, b, check_finite=False)
 
 
-def _lag(x, nodes):
-    c = np.ones(len(nodes))
-    for i in range(len(nodes)):
-        for j in range(len(nodes)):
-            if i != j: c[i] *= (x - nodes[j]) / (nodes[i] - nodes[j])
-    return c
-
-
 def _free_memory() -> float:
     """Available memory in bytes (0 when unknown)."""
     try:
@@ -598,207 +627,35 @@ def _free_memory() -> float:
             return 0.0
 
 
-def _reduced_waves(model, grid, Q, Y, z0):
-    """S and line impedances at the frequencies grid from the reduced solutions Q Y[i]."""
-    P = len(model.ports); S = np.zeros((len(grid), P, P), complex); ZC = np.zeros((len(grid), P), complex); gs = None
-    MQ = [(x, Mk @ Q) for x, Mk in model.samp]                 # port samples of the basis (41, m)
-    # per-frequency joint gamma fit (as in the direct solver), warm-started from the neighbouring frequency
-    for i in range(len(grid)):
-        Si, gi = model.waves(None, data=[(x, MQk @ Y[i]) for x, MQk in MQ], gam_start=gs)
-        ZC[i] = model.port_zc(grid[i], gi)
-        S[i] = Si if z0 is None else renorm(Si, ZC[i], z0); gs = model._last_gam_w
-    return S, ZC
-
-
-class _Reduced:
-    """Galerkin model on the basis Q (N, m) of w Z X = w V, with w Z interpolated from nodes: B[l] = (w Z)_l Q."""
-    def __init__(self, Q, B, V):
-        n = range(len(B))
-        self.A = np.array([Q.conj().T @ B[l] for l in n])                       # (n, m, m)
-        self.Gm = np.array([[B[l].conj().T @ B[k] for k in n] for l in n])      # (n, n, m, m)
-        self.H = np.array([B[l].conj().T @ V for l in n])                       # (n, m, P)
-        self.QV = Q.conj().T @ V; self.vv = np.linalg.norm(V, axis=0) ** 2
-
-    def solve(self, C, om):
-        """Coefficients (ngrid, m, P) at the frequencies om with the interpolation weights C (ngrid, n), and the
-        relative residual of the worst port at each."""
-        Y = np.linalg.solve(np.einsum('gl,lij->gij', C, self.A), om[:, None, None] * self.QV[None])
-        Gr = np.einsum('gl,gk,lkij->gij', C.conj(), C, self.Gm)
-        Hr = np.einsum('gl,lip->gip', C.conj(), self.H)
-        quad = np.einsum('gip,gij,gjp->gp', Y.conj(), Gr, Y).real
-        cross = np.einsum('gip,gip->gp', Y.conj(), Hr).real * om[:, None]
-        res = np.sqrt(np.maximum(quad - 2 * cross + om[:, None] ** 2 * self.vv[None], 0)) / (om[:, None] * np.sqrt(self.vv)[None])
-        return Y, res.max(1)
-
-
-NNODES_MAX = 9   # interpolation nodes of w*Z at most (fills held at once)
-
-
 def rb_sweep(model, fmin, fmax, nnodes=None, tol=1e-4, ngrid=201, kmax=40, log=None, reuse_lu=None, gpu=None,
-             freqs=None, z0=50.0, method=None):
-    """Reduced-basis frequency sweep.
+             freqs=None, z0=50.0, method=None, at=()):
+    """Frequency sweep with one basis for all frequencies of a band (bands.py).
 
-    w*Z(w) is interpolated in frequency from nnodes Chebyshev fills (it is nearly polynomial in w).
-    Galerkin projection on the span of full solutions; greedy choice of the next full solve by the
-    residual of the reduced solution on the whole grid. Returns grid, S, snapshot freqs, timings, residuals.
+    w Z(w) is a short series in the frequency; one factorisation in the middle of the band and a Galerkin projection on
+    few vectors, chosen by the residual on the whole grid, give the solution at every frequency. Returns grid, S, the
+    frequencies of the factorised matrices, timings, residuals.
 
     freqs: the frequencies to return (inside fmin..fmax), instead of ngrid evenly spaced ones. z0: the reference
     impedance S is renormalised to (scalar or one per port); None keeps the S of the solver, every port referred to its own
     line impedance, as Model.solve gives it (waves of the current: renorm makes power waves of it). The line impedances are
     in timings['zc'] (one row per frequency).
 
+    at: frequencies (inside fmin..fmax) whose currents are wanted as well: timings['X'] (len(at), Ne, P), the solutions
+    that Model.solve gives, for currents and far field.
+
+    tol: accuracy of the currents on the feed lines. nnodes: terms of the series in one band, without the check that they
+    are enough. kmax: limits the vectors of a band to kmax per port, at least 6 kmax. gpu: factorise on the GPU (None: when
+    CuPy finds one). reuse_lu is no longer used.
+
     method: 'dense', 'cbfm' or None (automatic, Model.choose_method). 'cbfm' solves large boards with a compressed
-    matrix (cbfm.cbfm_sweep); nnodes, reuse_lu and gpu do not apply then, and timings['method'] is 'cbfm'.
+    matrix (cbfm.cbfm_sweep); nnodes and gpu do not apply then, and timings['method'] is 'cbfm'.
     """
-    if model.choose_method(104, method) == 'cbfm':
-        from .cbfm import cbfm_sweep
-        g = np.linspace(fmin, fmax, ngrid) if freqs is None else np.asarray(freqs, float).ravel()
-        if g.min() < fmin * (1 - 1e-9) or g.max() > fmax * (1 + 1e-9):
-            raise ValueError('rb_sweep: freqs must lie inside fmin..fmax')
-        return cbfm_sweep(model, fmin, fmax, g, tol, kmax, log, z0)
-    adapt = nnodes is None
-    # first guess: 3 nodes up to a 1:1.6 band, else 5. The adaptive check refines 3 -> 5 -> 9 -> 17 (Chebyshev points
-    # with the ends are nested: the fills and the full solutions are kept, so a low first guess costs next to nothing;
-    # 17 only while they take less than a quarter of the free memory, each is N^2 complex); beyond that the band is
-    # split in two halves.
-    nnodes = nnodes or (3 if fmax / fmin < 1.6 else 5)
-    N0 = model.mesh.Ne
-    nmax = 17 if 17 * 16.0 * N0 ** 2 < 0.25 * _free_memory() else NNODES_MAX   # 17 nested nodes when they fit
-    # reuse_lu: GMRES with an earlier factor as preconditioner. Off unless asked for: it needs 30-60 iterations per
-    # port and keeps every factor in memory; a fresh symmetric factorisation is faster (N = 7900: 2 s)
-    reuse_lu = bool(reuse_lu)
-    if gpu is None: gpu = _have_gpu()
-    if gpu: reuse_lu = False   # measured on RTX 2080 Ti: GMRES reuse mostly fails at large N, fresh GPU LU is cheaper
-    tm = {'fill': 0.0, 'lu': 0.0, 'proj': 0.0, 'greedy': 0.0, 'waves': 0.0}
-    V = model.excitation(); N, P = V.shape
     grid = np.linspace(fmin, fmax, ngrid) if freqs is None else np.asarray(freqs, float).ravel()
-    if freqs is not None:
-        if grid.min() < fmin * (1 - 1e-9) or grid.max() > fmax * (1 + 1e-9):
-            raise ValueError('rb_sweep: freqs must lie inside fmin..fmax')
-        ngrid = len(grid)
-    om = 2 * np.pi * grid
-    vv = np.linalg.norm(V, axis=0) ** 2
-    # w*Z is interpolated from nnodes fills. The greedy residual is measured against that interpolant, so the
-    # interpolant itself is checked afterwards: (exact fill - interpolant) applied to the reduced solution, between
-    # nodes. Too large (a wide band: 1-6 GHz needs ~13 nodes) -> more nodes, again.
-    # (Before the check, a 1:6 band with 5 fixed nodes gave errors of 0.02 in S.)
-    fills = {}
-
-    key = lambda x: round(float(x), 12)
-
-    def fill(xs):
-        """w*Z at the normalised frequencies xs; the missing ones are filled together in one pass."""
-        new = [x for x in dict.fromkeys(key(x) for x in xs) if x not in fills]
-        if new:
-            t = time.time()
-            fs = [(fmin + fmax) / 2 + (fmax - fmin) / 2 * x for x in new]
-            for x, f, Z in zip(new, fs, model.assemble_many(fs)):
-                Z *= 2 * np.pi * f
-                fills[x] = Z
-            tm['fill'] += time.time() - t
-        return [fills[key(x)] for x in xs]
-
-    def between(n):
-        """Check points: the nodes of the next level (nested) nearest to x = -0.5 and 0.5, reused there."""
-        nxt = np.cos(np.pi * (2 * np.arange(n - 1) + 1) / (2 * (n - 1)))
-        return sorted({float(nxt[np.argmin(abs(nxt + 0.5))]), float(nxt[np.argmin(abs(nxt - 0.5))])})
-
-    Q = np.zeros((N, 0), complex); prod = {}                       # basis, and w*Z Q of every fill (by node)
-    snaps = []; lus = []
-    while True:
-        xn = np.cos(np.pi * np.arange(nnodes) / (nnodes - 1)) if adapt else \
-            np.cos((2 * np.arange(nnodes) + 1) * np.pi / (2 * nnodes))
-        fill(list(xn) + (between(nnodes) if adapt else []))        # the check points are needed in any case
-        Wn = fill(xn)
-        C = np.array([_lag((2 * f - fmin - fmax) / (fmax - fmin), xn) for f in grid])  # (ngrid, nnodes)
-        level = []                                                 # full solutions with this interpolant
-        def Wf(f):
-            return F.combine(tuple(Wn), _lag((2 * f - fmin - fmax) / (fmax - fmin), xn))
-        f_new = (fmin + fmax) / 2 if not snaps else None; y_new = None
-        while True:
-            if f_new is not None:
-                t = time.time()
-                W = Wf(f_new); rhs = 2 * np.pi * f_new * V
-                X = None
-                if lus and reuse_lu:
-                    # reuse the LU of the nearest earlier snapshot as preconditioner; start from the reduced solution
-                    from scipy.sparse.linalg import gmres, LinearOperator
-                    j = int(np.argmin([abs(fl - f_new) for fl, _ in lus])); lu0 = lus[j][1]
-                    Mop = LinearOperator((N, N), matvec=lambda v: lu0.solve(v), dtype=complex)
-                    Aop = LinearOperator((N, N), matvec=lambda v: W @ v, dtype=complex)
-                    X = np.zeros((N, P), complex); ok = True; it_tot = 0
-                    for p in range(P):
-                        cnt = [0]
-                        x0 = Q @ y_new[:, p] if y_new is not None else None
-                        xp, info = gmres(Aop, rhs[:, p], x0=x0, M=Mop, rtol=1e-9, restart=80, maxiter=2,
-                                         callback=lambda r: cnt.__setitem__(0, cnt[0] + 1), callback_type='pr_norm')
-                        it_tot += cnt[0]; X[:, p] = xp
-                        if np.linalg.norm(rhs[:, p] - W @ xp) > 1e-8 * np.linalg.norm(rhs[:, p]): ok = False; break
-                    tm.setdefault('gmres_its', []).append(it_tot if ok else -it_tot)
-                    if not ok: X = None
-                    rr = 0.0 if X is None else float(np.linalg.norm(rhs - W @ X) / np.linalg.norm(rhs))
-                if X is None:
-                    # single-precision LU + iterative refinement in double
-                    X, lu, rr = _solve_mixed(W, rhs, gpu, tol=1e-11)
-                    if reuse_lu: lus.append((f_new, lu))
-                    del lu
-                    tm['n_lu'] = tm.get('n_lu', 0) + 1
-                tm.setdefault('refine_res', []).append(float(rr))
-                del W
-                tm['lu'] += time.time() - t; snaps.append(f_new); level.append(f_new)
-                t = time.time()
-                for _ in range(2):
-                    X = X - Q @ (Q.conj().T @ X)
-                Xq, _ = np.linalg.qr(X)
-                Q = np.hstack([Q, Xq])
-            t = time.time()
-            # products with the part of the basis a node has not seen yet (all of it for the nodes of a finer level)
-            for x, W in zip(xn, Wn):
-                B0 = prod.get(key(x), Q[:, :0])
-                if B0.shape[1] < Q.shape[1]:
-                    prod[key(x)] = np.hstack([B0, W @ Q[:, B0.shape[1]:]])
-            B = [prod[key(x)] for x in xn]
-            m_ = Q.shape[1]
-            red = _Reduced(Q, B, V); A, QV = red.A, red.QV
-            tm['proj'] += time.time() - t
-            t = time.time()
-            Y, err = red.solve(C, om)
-            err[np.isin(grid, level)] = 0
-            tm['greedy'] += time.time() - t
-            if log: log(f'k={len(snaps)} m={m_} maxres={err.max():.2e} at {grid[err.argmax()]/1e9:.4f} GHz')
-            if err.max() < tol or len(snaps) >= kmax: break
-            f_new = grid[int(err.argmax())]; y_new = Y[int(err.argmax())]
-        if not adapt:
-            break
-        rc = 0.0
-        for x, Wx in zip(between(nnodes), fill(between(nnodes))):
-            w = np.pi * (fmin + fmax + (fmax - fmin) * x)
-            y = np.linalg.solve(np.einsum('l,lij->ij', _lag(x, xn), A), w * QV)
-            X = Q @ y
-            R = Wx @ X - Wf((fmin + fmax) / 2 + (fmax - fmin) / 2 * x) @ X   # the interpolation error only
-            rc = max(rc, float((np.linalg.norm(R, axis=0) / (w * np.sqrt(vv))).max()))
-        tm.setdefault('interp_check', []).append((nnodes, rc))
-        if log: log(f'{nnodes} interpolation nodes: true residual {rc:.2e}')
-        if rc <= tol:
-            break
-        if 2 * nnodes - 1 > nmax:
-            # too wide for one interpolant: both halves on their own
-            del Wn, Wx, B, Q, lus; fills.clear(); prod.clear()
-            fm = 0.5 * (fmin + fmax)
-            lo, hi = grid[grid <= fm], grid[grid > fm]
-            if log: log(f'band {fmin/1e9:.4g}-{fmax/1e9:.4g} GHz split at {fm/1e9:.4g} GHz')
-            parts = [rb_sweep(model, a, b, None, tol, ngrid, kmax, log, reuse_lu, gpu, freqs=g, z0=z0)
-                     for a, b, g in ((fmin, fm, lo), (fm, fmax, hi)) if len(g)]
-            S = np.concatenate([q[1] for q in parts]); err = np.concatenate([q[4] for q in parts])
-            tm2 = {k: sum(q[3].get(k, 0.0) for q in parts) for k in ('fill', 'lu', 'proj', 'greedy', 'waves', 'n_lu')}
-            tm2['fill'] += tm['fill']; tm2['lu'] += tm['lu']; tm2['n_lu'] += tm.get('n_lu', 0)
-            tm2['zc'] = np.concatenate([q[3]['zc'] for q in parts])
-            tm2['interp_check'] = tm['interp_check'] + [c for q in parts for c in q[3].get('interp_check', [])]
-            tm2['gpu'] = bool(gpu); tm2['N'] = int(N); tm2['split'] = True
-            return grid, S, np.concatenate([q[2] for q in parts]), tm2, err
-        nnodes = 2 * nnodes - 1
-    t = time.time()
-    S, tm['zc'] = _reduced_waves(model, grid, Q, Y, z0)
-    tm['waves'] += time.time() - t
-    tm['gpu'] = bool(gpu); tm['N'] = int(N)
-    return grid, S, np.array(snaps), tm, err
+    for f in (grid, np.asarray(at, float)):
+        if len(f) and (f.min() < fmin * (1 - 1e-9) or f.max() > fmax * (1 + 1e-9)):
+            raise ValueError('rb_sweep: the frequencies must lie inside fmin..fmax')
+    if model.choose_method(60, method) == 'cbfm':
+        from .cbfm import cbfm_sweep
+        return cbfm_sweep(model, fmin, fmax, grid, tol, kmax, log, z0, at)
+    from .bands import band_sweep
+    return band_sweep(model, fmin, fmax, grid, tol, kmax, log, z0, nnodes, _have_gpu() if gpu is None else gpu, at)
