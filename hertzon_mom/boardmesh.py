@@ -379,7 +379,7 @@ class Layout:
             if self.N > 1:                       # not the corners of plates and what is only a via
                 hot = unary_union([z for z in self.wide(i, hot) if z.area > 0.1 * self.gap[i] ** 2])
             self.hot[i] = hot
-        if self.N == 1 and self.hot[1].area == 0 and not driven.get(0):
+        if self.N == 1 and not driven.get(0) and 1 in self.hot and self.hot[1].area == 0:
             self.hot[1] = self.metal[1]
         self.slots = {i: unary_union(self.openings(i)) for i in self.metal}
         self.all_hot = unary_union(list(self.hot.values()))
@@ -441,7 +441,8 @@ class Layout:
         driven[hi].append(shapely.Point(r))
         self.names.append(name)
         self.order.append(('wall', len(self.walls) - self.vias))
-        self.walls.append(Wall(lo, hi, (at[lo], at[hi])) if lo < hi else Wall(hi, lo, (at[hi], at[lo]), -1))
+        sign = -1 if (lo > hi) != bool(p.get('invert')) else 1
+        self.walls.append(Wall(min(lo, hi), max(lo, hi), (at[min(lo, hi)], at[max(lo, hi)]), sign))
 
     def gap_port(self, p, ground, driven):
         """A port across a gap in the metal of one interface."""

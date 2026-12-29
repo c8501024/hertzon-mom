@@ -58,10 +58,10 @@ def turned(geo):
 
 
 @pytest.mark.parametrize('geo, f, fem', [
-    # S11 of adaptive 3D FEM: with small tetrahedra at the slot (58,046), and with 80,972 tetrahedra
+    # S11 of adaptive 3D FEM: with small tetrahedra at the slot (58,046), and with 93,874 tetrahedra
     (aperture_patch(), (4.2, 4.4, 4.6, 4.8, 5.0, 5.6), (0.335 + 0.685j, 0.532 - 0.081j, -0.288 - 0.270j, -0.352 + 0.516j,
                                                         0.290 + 0.722j, 0.704 - 0.575j)),
-    (inverted_f_on_four_layers(), (2.4, 2.6, 2.8), (-0.071 - 0.083j, -0.355 + 0.296j, -0.250 + 0.710j))],
+    (inverted_f_on_four_layers(), (2.4, 2.6, 2.8), (-0.048 - 0.141j, -0.373 + 0.301j, -0.261 + 0.698j))],
     ids=['patch over a slot', 'inverted-F'])
 def test_antennas_on_several_layers_agree_with_fem(geo, f, fem):
     r = BoardModel(geo, sigma=5.8e7).sweep(np.array(f) * 1e9, power=False)
@@ -159,6 +159,22 @@ def test_line_through_the_board():
     assert r.balance['radiated'].max() < 0.02
     open_ = {**geo, 'vias': geo['vias'][1:]}    # without the via nothing gets through
     assert abs(BoardModel(open_, sigma=5.8e7, fmax=4e9).sweep([1e9], power=False).s[0, 1, 0]) < 0.1
+
+
+def test_a_port_turned_around_and_metal_on_the_underside_only():
+    geo = line()
+    a, b = geo['ports']
+    S, T = (BoardModel({**geo, 'ports': [a, p]}, 4.4, 0.02, fmax=2e9).sweep([1e9], power=False).s[0]
+            for p in (b, {**b, 'invert': True}))
+    assert abs(T - S * [[1, -1], [-1, 1]]).max() < 1e-6
+    dipole = dict(h=0.8 * MM, board=box(0, 0, 60 * MM, 10 * MM), polys=[],
+                  ports=[{'name': '1', 'ref': [29.5 * MM, 5 * MM], 'dir': [1, 0], 'width': 2 * MM, 'gap': 1 * MM}])
+    arms = [box(5 * MM, 4 * MM, 29.5 * MM, 6 * MM), box(30.5 * MM, 4 * MM, 55 * MM, 6 * MM)]
+    port = dipole['ports'][0]
+    top = BoardModel({**dipole, 'polys': arms}, 4.4, 0.02, fmax=2.6e9).sweep([2.2e9], power=False).s
+    under = BoardModel({**dipole, 'ground': arms, 'ports': [{**port, 'layer': 'bottom'}]}, 4.4, 0.02,
+                       fmax=2.6e9).sweep([2.2e9], power=False).s
+    assert abs(top - under).max() < 2e-3
 
 
 def test_layers_through_sweep_and_currents_of_every_sheet():

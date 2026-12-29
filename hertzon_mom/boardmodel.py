@@ -34,7 +34,8 @@ class BoardModel:
     polygons}, with the interfaces numbered from 0, the underside, to the number of layers, the top. Grounds and planes are
     metal like any other, on any interface. 'vias' have the ends 'from' and 'to', interfaces (default: the whole board), and
     connect with all metal in between that they touch. Ports from a ground to a line: 'from' the interface of the ground,
-    'to' that of the line (default 0 and the top), ports across a gap: 'layer' is an interface.
+    'to' that of the line (default 0 and the top), 'invert': true turns the voltage of the port around. Ports across a gap:
+    'layer' is an interface.
 
     Ports are lumped: they are referred to the impedance given to sweep. sigma: conductivity of the metal (S/m), None:
     ideal; thickness: its thickness (m), for the loss only. fmax: highest frequency of interest, for the mesh, by default

@@ -266,6 +266,20 @@ and E_φ, lies within 2 % of its peak from that of the FEM in every direction, a
 conductor loss of microstrip lines, strip and ground together, is 3 to 12 % above the exact static solution (four lines
 on substrates of 0.25 to 1.6 mm).
 
+### Boards with several layers
+
+A patch fed through a slot (line on the underside of 0.508 mm, slotted ground, patch on 1.6 mm above it, board 50 × 50 mm) and
+an inverted-F antenna on a board of four metal layers (30 × 45 mm, 0.2 + 1.1 + 0.2 mm, ground on all layers, joined by vias).
+The FEM is that of Hertzon at ΔS = 0.02 to 0.09, the fine FEM has 58,000 and 94,000 tetrahedra:
+
+| Antenna | Unknowns | Time, MoM / FEM | Best match, MoM / FEM / fine FEM | Largest difference of S11 from the fine FEM | Radiation efficiency, MoM / fine FEM |
+|---|---|---|---|---|---|
+| Patch over a slot, 4.2–5.6 GHz | 3,499 | 3 / 40 s | 4.585 / 4.501 / 4.585 GHz | 0.09 | 89.8 / 90.4 % at 4.9 GHz |
+| Inverted-F, four layers, 2–3 GHz | 7,766 | 24 / 138 s | 2.395 / 2.405 / 2.405 GHz | 0.09 | 87.7 / 88.5 % at 2.4 GHz |
+
+The slot is hard for the FEM: its adaptive result at ΔS = 0.09 is up to 0.25 away from that of the fine mesh, which had small
+tetrahedra at the slot from the start.
+
 ### Filters and a thin patch, with both models
 
 Three layouts from Hertzon with one dielectric layer. The infinite `Model` and the `BoardModel`, which ends at the edge
