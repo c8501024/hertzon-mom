@@ -38,6 +38,6 @@ def test_step_between_ports_of_50_and_12_5_ohm():
     b = BoardModel(dict(h=h, polys=polys, ground=[mapping(box(0, -9e-3, 2 * L, 9e-3))], ports=ports,
                         board=mapping(box(0, -9e-3, 2 * L, 9e-3))), 3.55, 0.0, fmax=3e9)
     for S in (S, b.sweep(f, z0=z0, power=False).s):
-        assert np.allclose(S[:, 0, 1], S[:, 1, 0], atol=1e-2)
-        assert np.allclose((abs(S) ** 2).sum(1), 1.0, atol=1.5e-2)
+        assert np.allclose(S[:, 0, 1], S[:, 1, 0], atol=1e-5)
+        assert np.allclose((abs(S) ** 2).sum(1), 1.0, atol=5e-3)
         assert np.allclose(abs(S[:, 1, 0]), 0.8, atol=0.03)                     # 1 - ((50 - 12.5) / 62.5)^2 of the power

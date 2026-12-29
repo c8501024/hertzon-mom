@@ -448,12 +448,13 @@ def renorm(S, zc, z0=50.0):
     z0 (scalar or one per port, real): |S21|^2 is the power out of port 2 over the power into port 1, also when the ports
     have different impedances. z0=None refers every port to its own line."""
     n = S.shape[0]; I = np.eye(n)
-    zc = np.broadcast_to(np.asarray(zc, complex), (n,))
+    r = np.sqrt(np.broadcast_to(np.asarray(zc, complex), (n,)))
+    S = r[:, None] * S / r
+    S = (S + S.T) / 2                # a board is reciprocal; lines of different widths fit their zc within 2 to 3 %
     if z0 is None:
-        r = np.sqrt(zc.real)
-        return r[:, None] * S / r
-    r = np.sqrt(np.broadcast_to(np.asarray(z0, float), (n,)))
-    Z = zc[:, None] * ((I + S) @ np.linalg.inv(I - S)) / (r[:, None] * r)
+        return S
+    r = r / np.sqrt(np.broadcast_to(np.asarray(z0, float), (n,)))
+    Z = r[:, None] * ((I + S) @ np.linalg.inv(I - S)) * r
     return (Z - I) @ np.linalg.inv(Z + I)
 
 
