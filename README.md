@@ -280,6 +280,9 @@ The FEM is that of Hertzon at ΔS = 0.02 to 0.09, the fine FEM has 58,000 and 94
 The slot is hard for the FEM: its adaptive result at ΔS = 0.09 is up to 0.25 away from that of the fine mesh, which had small
 tetrahedra at the slot from the start.
 
+A via that takes a line from the top through two grounds to the underside (14 × 8 mm, 0.25 + 0.8 + 0.25 mm) has S11 and S21 within
+0.06 of the FEM (81,977 tetrahedra) from 3 to 3.75 GHz. Above that the two grounds resonate, see [Limitations](#limitations).
+
 ### Filters and a thin patch, with both models
 
 Three layouts from Hertzon with one dielectric layer. The infinite `Model` and the `BoardModel`, which ends at the edge
@@ -353,6 +356,9 @@ Boards of finite size (`BoardModel`):
 
 - All layers have the outline of the board, which must be thin compared with the wavelength: the field in the ring around
   the board is taken as constant over the thickness of all layers.
+- Where two planes both end exactly at the edge of the board, the resonances of the space between them come out 1 to 3 % too
+  low: planes of 14 × 8 mm joined by two vias have it at 4.14 GHz (FEM 4.19 GHz), between two more layers at 4.06 GHz (FEM
+  4.18 GHz). With the planes 3 mm inside the edge they agree (4.073 and 4.075 GHz).
 - Ports are lumped, without a feed line that is taken out of the result. Vias are ideal conductors.
 - S11 of the antennas above is within 0.09 of the fine FEM over the whole band, resonances within 0.5 %. `mesh_level="accurate"`
   changes S11 by about 0.02. Without loss, the radiated power is within 1 % of the accepted power.
