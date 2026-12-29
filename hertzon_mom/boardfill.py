@@ -21,6 +21,9 @@ from .simd import D8, F8, F16, double, high, load8, load16, log8, low, pick, poi
     store, swap, take, total, turn, whole
 
 CHUNK = 8                                        # triangles per chunk
+SMOOTH, AWAY = 0.3, 0.9                          # close pairs: 7 points are enough this far above the plane of the other
+                                                 # triangle, or away from its sides, over their own triangle's longest side
+HALF = 0.5                                       # and for the smooth rest on a triangle shorter than this times the other
 BLOCK = 4                                        # vectors that product takes at once
 OPTIONS = dict(nogil=True, fastmath=True, error_model='numpy')
 jit = nb.njit(cache=True, **OPTIONS)
@@ -99,6 +102,18 @@ def potential(v0, v1, v2, v3, v4, v5, X, Y, z):
 
 
 @inline
+def beside(v0, v1, v2, v3, v4, v5, X, Y):
+    """Square of the distance of a point from the sides of a triangle."""
+    out = 1e300
+    for ax, ay, bx, by in ((v0, v1, v2, v3), (v2, v3, v4, v5), (v4, v5, v0, v1)):
+        sx, sy, dx, dy = bx - ax, by - ay, X - ax, Y - ay
+        t = min(max((dx * sx + dy * sy) / (sx * sx + sy * sy), 0.0), 1.0)
+        dx, dy = dx - t * sx, dy - t * sy
+        out = min(out, dx * dx + dy * dy)
+    return out
+
+
+@inline
 def close_pair(ci, di, Hi, Pi, si, li, wi, cj, dj, Hj, Pj, sj, lj, wj, z):
     """Moments (1, d, d', d.d') of 1 / R over two triangles close to each other in planes at distance z: exact over one, a
     rule on the one with the smaller height, 28 points, or 7 where the distance has smoothed the potential. c centroid,
@@ -111,7 +126,7 @@ def close_pair(ci, di, Hi, Pi, si, li, wi, cj, dj, Hj, Pj, sj, lj, wj, z):
     v0, v1, v2, v3, v4, v5 = (Pw[0] - cw[0], Pw[1] - cw[1], Pw[2] - cw[0], Pw[3] - cw[1], Pw[4] - cw[0], Pw[5] - cw[1])
     A = 2 / abs((v2 - v0) * (v5 - v1) - (v3 - v1) * (v4 - v0))
     X, Y = co[0] - cw[0], co[1] - cw[1]
-    few = z > 0.3 * do[0]
+    few = z > SMOOTH * do[0] or beside(v0, v1, v2, v3, v4, v5, X, Y) > (AWAY * do[0]) ** 2
     s = double(splat8(np.float32(0)))
     ox, oy, wx, wy, dd = s, s, s, s, s
     for o in range(0, 8 if few else 32, 8):
@@ -151,39 +166,40 @@ def node(s):
 def distant(tab, cc, dx, dy, idu, du, Sp, Sq, nv, singular):
     """Moments of the kernels over a pair with some distance: expansion to second order about the centroids."""
     R = math.sqrt(dx * dx + dy * dy)
-    ir = 1 / R
-    ux, uy = dx * ir, dy * ir
+    r = 1 / R
+    ux, uy, ir = np.float32(dx * r), np.float32(dy * r), np.float32(r)
     k, t = node(R * idu)
-    t *= du
+    t, two, half = splat8(np.float32(t * du)), np.float32(2), np.float32(0.5)
     pxx, pxy, pyy, qxx, qxy, qyy = Sp[0], Sp[1], Sp[2], Sq[0], Sq[1], Sq[2]
     px, py, qx, qy = pxx * ux + pxy * uy, pxy * ux + pyy * uy, qxx * ux + qxy * uy, qxy * ux + qyy * uy
     P = ux * (px + qx) + uy * (py + qy)
     Q, m = (pxx + pyy + qxx + qyy - P) * ir, px * qx + py * qy
-    l = (pxx * qxx + 2 * pxy * qxy + pyy * qyy - m) * ir
+    l = (pxx * qxx + two * pxy * qxy + pyy * qyy - m) * ir
     n = shift(tab, 48 * nv * k)
-    n1, g2 = load16(n, 16), load16(n, 32)
-    g0, g1 = load16(n, 0) + t * (n1 + (0.5 * t) * g2), n1 + t * g2
+    a1, a2, b1, b2 = load8(n, 16), load8(n, 32), load8(n, 24), load8(n, 40)
+    a0, b0 = load8(n, 0) + t * (a1 + (half * t) * a2), load8(n, 8) + t * (b1 + (half * t) * b2)
+    a1, b1 = a1 + t * a2, b1 + t * b2
+    i8, p8, q8 = splat8(ir), splat8(half * P), splat8(half * Q)
     if singular:
-        c = load16(cc, 0) * ir
-        g0 += c
-        c = c * ir
-        g1 = g1 - c
-        g2 += (2 * ir) * c
-    g = g0 + 0.5 * (P * g2 + Q * g1)
-    a1, a2 = low(g1), low(g2)
+        c, d = load8(cc, 0) * i8, load8(cc, 8) * i8
+        a0, b0 = a0 + c, b0 + d
+        c, d = c * i8, d * i8
+        a1, b1 = a1 - c, b1 - d
+        a2, b2 = a2 + (two * i8) * c, b2 + (two * i8) * d
+    a0, b0 = a0 + p8 * a2 + q8 * a1, b0 + p8 * b2 + q8 * b1
     z = a1 * 0.0
     if nv == 2:
         n = shift(n, 48)
         n1, z2 = load8(n, 16), load8(n, 32)
-        z0, z1 = load8(n, 0) + t * (n1 + (0.5 * t) * z2), n1 + t * z2
+        z0, z1 = load8(n, 0) + t * (n1 + (half * t) * z2), n1 + t * z2
         if singular:
-            c8 = load8(cc, 16) * ir
-            z0 += c8
-            c8 = c8 * ir
-            z1 = z1 - c8
-            z2 += (2 * ir) * c8
-        z = z0 + 0.5 * (P * z2 + Q * z1)
-    return g, px * a1, py * a1, -qx * a1, -qy * a1, -m * a2 - l * a1, z
+            c = load8(cc, 16) * i8
+            z0 = z0 + c
+            c = c * i8
+            z1 = z1 - c
+            z2 = z2 + (two * i8) * c
+        z = z0 + p8 * z2 + q8 * z1
+    return a0, b0, px * a1, py * a1, -qx * a1, -qy * a1, -m * a2 - l * a1, z
 
 
 @inline
@@ -231,37 +247,44 @@ def rule(tab, cc, cx, cy, idu, du, p, wp, np_, sp, q, wq, nq, sq, nv, full, room
         qy += w * sy
         dd += w * (x * sx + y * sy)
         z += w * z0
-    return g, px, py, qx, qy, dd, z
+    return low(g), high(g), px, py, qx, qy, dd, z
 
 
 @jit
-def work(Y, start, lowest, to, unknown, share, lock, counter, chunks, parts, blocks, c_, d_, H_, P_, S_, s_, l_, l2_, f_, g_,
-         w_, tables, heights, idu, near, mid, big, wide_):
+def work(Y, start, lowest, to, unknown, share, at_, others, lock, counter, chunks, parts, blocks, c_, d_, H_, P_, S_, s_, l_,
+         l2_, f_, x_, w_, tables, heights, idu, near, mid, wide_):
     """One thread of the fill. parts: first element, elements, functions, those that are unknowns of their own (the first
-    ones), row in T of the first function and of the first vertical pulse, pulses that are unknowns of their own. T (to,
-    unknown, share: a sparse matrix by rows): the unknowns that a function or pulse belongs to. blocks: the parts p and q,
-    symmetric, vertical currents (0 none, 1 charge of p over pulses of q, 2 pulses over pulses), images and where in
-    `tables` the tables, the factors c of the c / rho parts, the tables without the images and the factors of the images
-    start, and where in `heights` the heights of the images. Pairs further than near (mid) times their longest side are
+    ones), row in T of the first function and of the first vertical pulse, pulses that are unknowns of their own, first
+    place in `others` of the unknowns that the rest of the functions and pulses belong to, and their number. T (to,
+    unknown, share: a sparse matrix by rows): the unknowns that a function or pulse belongs to, at_: their places among
+    those of the part in `others`. blocks: the parts p and q, symmetric, vertical currents (0 none, 1 charge of p over
+    pulses of q, 2 pulses over pulses), images and where in `tables` the tables, the factors c of the c / rho parts, the
+    tables without the images and the factors of the images start, and where in `heights` the heights of the images. Pairs
+    further apart than near (mid) times their size, 0.7 of the longer and 0.3 of the shorter of their longest sides, are
     expanded (take 7 x 7 points). s_, l_: points of the rules with 7 and 28 points about the centroids, l2_ the same as
-    doubles, w_: their weights, per part 8 + 32 numbers."""
-    buf_, map_ = np.empty(8 * big, np.float32), np.full(wide_, -1, np.int32)
+    doubles, w_: their weights, per part 8 + 32 numbers. x_: for every corner the vector from there to the centroid and half
+    of the charge of the function. wide_: functions and elements that a part has at most."""
+    buf_, map_ = np.empty(8 * (4 * CHUNK + 1) * wide_, np.float32), np.full(wide_, -1, np.int32)
     room_, index_ = np.empty(64, np.float32), np.empty(32, np.int32)
     buf, map, room, index = pointer(buf_), pointer(map_), pointer(room_), pointer(index_)
-    ax, ay, gk, base = np.empty(3), np.empty(3), np.empty(3), np.empty(3, np.int64)
-    bx, by, gl = np.empty(3), np.empty(3), np.empty(3)
+    base, two = np.empty(3, np.int64), np.float32(2)
     rows, loc = np.empty(3 * CHUNK, np.int64), np.empty((CHUNK, 3), np.int64)
-    C, D, H, P, S, s7, s28, d28, F, G, W = (pointer(c_), pointer(d_), pointer(H_), pointer(P_), pointer(S_), pointer(s_),
-                                            pointer(l_), pointer(l2_), pointer(f_), pointer(g_), pointer(w_))
+    sums_ = np.empty(8 * 3 * CHUNK * (max(parts[:, 8].max(), 1) + 1), np.float32)
+    sums, place = pointer(sums_), np.full(len(start), -1, np.int32)
+    most = 3 * CHUNK * np.diff(to).max()         # unknowns that the functions of a chunk belong to
+    found, count = np.empty(most, np.int64), np.empty(most, np.int64)
+    which, times = np.empty((most, 3 * CHUNK), np.int64), np.empty((most, 3 * CHUNK), np.float32)
+    C, D, H, P, S, s7, s28, d28, F, X, W = (pointer(c_), pointer(d_), pointer(H_), pointer(P_), pointer(S_), pointer(s_),
+                                            pointer(l_), pointer(l2_), pointer(f_), pointer(x_), pointer(w_))
     L, T, mat = pointer(lock), pointer(tables), pointer(Y)
     du = 1 / idu
     while True:
         n = take(pointer(counter), 1)
         if n >= len(chunks):
             break
-        b, i0, i1 = chunks[n, 0], chunks[n, 1], chunks[n, 2]
-        ip, iq, sym, Z, images = blocks[b, 0], blocks[b, 1], blocks[b, 2], blocks[b, 3], blocks[b, 4]
-        o_tab, o_c, o_rest, o_cs, o_h = blocks[b, 5], blocks[b, 6], blocks[b, 7], blocks[b, 8], blocks[b, 9]
+        block, i0, i1 = chunks[n, 0], chunks[n, 1], chunks[n, 2]
+        ip, iq, sym, Z, images = blocks[block, 0], blocks[block, 1], blocks[block, 2], blocks[block, 3], blocks[block, 4]
+        o_tab, o_c, o_rest, o_cs, o_h = blocks[block, 5], blocks[block, 6], blocks[block, 7], blocks[block, 8], blocks[block, 9]
         p0, pn, p_first, p_pulse = parts[ip, 0], parts[ip, 2], parts[ip, 4], parts[ip, 5]
         q0, qt, qn, q_own, q_first, q_pulse, q_up = (parts[iq, 0], parts[iq, 1], parts[iq, 2], parts[iq, 3], parts[iq, 4],
                                                      parts[iq, 5], parts[iq, 6])
@@ -271,6 +294,7 @@ def work(Y, start, lowest, to, unknown, share, lock, counter, chunks, parts, blo
         for m in range(16 * nv):
             singular |= cc[m] != 0
         wp7, wq7 = shift(W, 40 * ip), shift(W, 40 * iq)
+        more, first_more = parts[iq, 8], parts[iq, 7]
         wp28, wq28 = shift(W, 40 * ip + 8), shift(W, 40 * iq + 8)
         nc = qn + 1
         wide = nc + (qt if Z else 0)
@@ -296,25 +320,28 @@ def work(Y, start, lowest, to, unknown, share, lock, counter, chunks, parts, blo
             for k in range(3):
                 l = loc[i - i0, k]
                 base[k] = (nr if l < 0 else l) * wide
-                ax[k], ay[k], gk[k] = cx - P[6 * e + 2 * k], cy - P[6 * e + 2 * k + 1], G[3 * e + k] / 4
+            v = shift(X, 9 * e)
             for j in range(i if sym else 0, qt):
                 o = q0 + j
-                dx, dy, dm = cx - C[2 * o], cy - C[2 * o + 1], max(di, D[o])
+                dx, dy, dm = cx - C[2 * o], cy - C[2 * o + 1], 0.7 * max(di, D[o]) + 0.3 * min(di, D[o])
                 far = (dx * dx + dy * dy) / (dm * dm)
                 if far > near * near:
-                    g, px, py, qx, qy, dd, z = distant(tab, cc, dx, dy, idu, du, shift(S, 3 * e), shift(S, 3 * o), nv,
+                    a, b, px, py, qx, qy, dd, z = distant(tab, cc, dx, dy, idu, du, shift(S, 3 * e), shift(S, 3 * o), nv,
                                                        singular)
                 elif far > mid * mid:
-                    g, px, py, qx, qy, dd, z = rule(tab, cc, dx, dy, idu, du, shift(s7, 16 * e), wp7, 7, 8,
+                    a, b, px, py, qx, qy, dd, z = rule(tab, cc, dx, dy, idu, du, shift(s7, 16 * e), wp7, 7, 8,
                                                     shift(s7, 16 * o), wq7, 7, 8, nv, singular, room, index)
                 else:
                     # what is left in one plane or between the two is smooth; the kernels of the ring are as steep as
                     # log(R)
-                    if nv == 1 and images:
-                        g, px, py, qx, qy, dd, z = rule(rest, cc, dx, dy, idu, du, shift(s7, 16 * e), wp7, 7, 8,
+                    if D[o] >= di and (nv == 1 and images or di < HALF * D[o]):
+                        a, b, px, py, qx, qy, dd, z = rule(rest, cc, dx, dy, idu, du, shift(s7, 16 * e), wp7, 7, 8,
                                                         shift(s28, 64 * o), wq28, 28, 32, nv, False, room, index)
+                    elif D[o] < di and (nv == 1 and images or D[o] < HALF * di):
+                        a, b, qx, qy, px, py, dd, z = rule(rest, cc, 0.0 - dx, 0.0 - dy, idu, du, shift(s7, 16 * o), wq7, 7, 8,
+                                                        shift(s28, 64 * e), wp28, 28, 32, nv, False, room, index)
                     else:
-                        g, px, py, qx, qy, dd, z = rule(rest, cc, dx, dy, idu, du, shift(s28, 64 * e), wp28, 28, 32,
+                        a, b, px, py, qx, qy, dd, z = rule(rest, cc, dx, dy, idu, du, shift(s28, 64 * e), wp28, 28, 32,
                                                         shift(s28, 64 * o), wq28, 28, 32, nv, False, room, index)
                     for t in range(images):
                         cs = shift(T, o_cs + 16 * nv * t)
@@ -322,9 +349,9 @@ def work(Y, start, lowest, to, unknown, share, lock, counter, chunks, parts, blo
                             shift(C, 2 * e), shift(D, e), shift(H, e), shift(P, 6 * e), shift(s7, 16 * e),
                             shift(d28, 64 * e), wp7, shift(C, 2 * o), shift(D, o), shift(H, o), shift(P, 6 * o),
                             shift(s7, 16 * o), shift(d28, 64 * o), wq7, heights[o_h + t])
-                        c16 = load16(cs, 0)
-                        c8 = low(c16)
-                        g += m0 * c16
+                        c8 = load8(cs, 0)
+                        a += m0 * c8
+                        b += m0 * load8(cs, 8)
                         px += m1 * c8
                         py += m2 * c8
                         qx += m3 * c8
@@ -332,54 +359,92 @@ def work(Y, start, lowest, to, unknown, share, lock, counter, chunks, parts, blo
                         dd += m5 * c8
                         if nv == 2:
                             z += m0 * load8(cs, 16)
-                half = 0.5 if sym and i == j else 1.0
-                a, e0 = low(g), 4.0 * high(g) + dd
-                for l in range(3):
-                    bx[l], by[l] = C[2 * o] - P[6 * o + 2 * l], C[2 * o + 1] - P[6 * o + 2 * l + 1]
-                    gl[l] = G[3 * o + l] * half
+                if sym and i == j:
+                    a, b, px, py, qx, qy, dd, z = 0.5 * a, 0.5 * b, 0.5 * px, 0.5 * py, 0.5 * qx, 0.5 * qy, 0.5 * dd, 0.5 * z
+                b = 4.0 * b + dd
+                r, f = shift(X, 9 * o), shift(F, 3 * o)
                 for k in range(3):
-                    w = gk[k]
-                    E = w * (e0 + ax[k] * qx + ay[k] * qy)
-                    Ex, Ey = w * (ax[k] * a + px), w * (ay[k] * a + py)
+                    w, x, y = splat8(v[3 * k + 2]), splat8(v[3 * k]), splat8(v[3 * k + 1])
+                    E, Ex, Ey = w * (b + x * qx + y * qy), w * (x * a + px), w * (y * a + py)
                     for l in range(3):
-                        at = 8 * (base[k] + F[3 * o + l])
-                        store(buf, at, load8(buf, at) + gl[l] * (E + bx[l] * Ex + by[l] * Ey))
+                        at = 8 * (base[k] + f[l])
+                        store(buf, at, load8(buf, at) + splat8(r[3 * l + 2]) * (E + splat8(r[3 * l]) * Ex + splat8(r[3 * l + 1]) * Ey))
                     if Z == 1:
                         at = 8 * (base[k] + nc + j)
-                        store(buf, at, load8(buf, at) + (4 * w) * z)
+                        store(buf, at, load8(buf, at) + (two * w) * z)
                 if Z == 2:
                     at = 8 * (vert + (i - i0) * qt + j)
-                    store(buf, at, load8(buf, at) + half * z)
-        for r in range(nr + (i1 - i0 if Z == 2 else 0)):  # add the rows to those of their unknowns
-            up = r >= nr
-            row = p_pulse + i0 + r - nr if up else p_first + rows[r]
-            src = shift(buf, 8 * (vert + (r - nr) * qt) if up else 8 * r * wide)
-            for e in range(to[row], to[row + 1]):
-                u, w = unknown[e], share[e]
-                dst = shift(mat, 8 * start[u])
+                    store(buf, at, load8(buf, at) + z)
+        # every unknown gets the rows of the functions, then of the pulses that it has a share in
+        for up in range(2 if Z == 2 else 1):
+            nu = 0
+            for r in range(i1 - i0 if up else nr):
+                row = p_pulse + i0 + r if up else p_first + rows[r]
+                if more:
+                    src, dst = shift(buf, 8 * (vert + r * qt if up else r * wide)), shift(sums, 8 * r * more)
+                    sums_[8 * r * more:8 * (r + 1) * more] = 0
+                    if not up:
+                        gather(dst, src, to, at_, share, q_first, q_own, qn)
+                    if Z:
+                        gather(dst, src if up else shift(src, 8 * nc), to, at_, share, q_pulse, q_up, qt)
+                for e in range(to[row], to[row + 1]):
+                    u = unknown[e]
+                    if place[u] < 0:
+                        place[u] = nu
+                        found[nu], count[nu] = u, 0
+                        nu += 1
+                    k = place[u]
+                    which[k, count[k]], times[k, count[k]] = r, share[e]
+                    count[k] += 1
+            for k in range(nu):
+                u = found[k]
+                place[u] = -1
+                dst, least = shift(mat, 8 * start[u]), lowest[u]
                 while swap(shift(L, u), 1):
                     pass
-                if not up:
-                    add_row(dst, src, w, lowest[u], q_own, qn, q_first, to, unknown, share)
-                if Z:
-                    add_row(dst, src if up else shift(src, 8 * nc), w, lowest[u], q_up, qt, q_pulse, to, unknown, share)
+                for c in range(0, count[k], 4):
+                    m, r0, w0 = count[k] - c, which[k, c], times[k, c]
+                    r1, w1 = (which[k, c + 1], times[k, c + 1]) if m > 1 else (r0, two * 0)
+                    r2, w2 = (which[k, c + 2], times[k, c + 2]) if m > 2 else (r0, two * 0)
+                    r3, w3 = (which[k, c + 3], times[k, c + 3]) if m > 3 else (r0, two * 0)
+                    if q_own and not up:
+                        f = unknown[to[q_first]]
+                        add4(shift(dst, 8 * f), max(least - f, 0), q_own, buf, wide, r0, r1, r2, r3, w0, w1, w2, w3, m)
+                    if q_up and Z:
+                        f = unknown[to[q_pulse]]
+                        add4(shift(dst, 8 * f), max(least - f, 0), q_up, shift(buf, 8 * (vert if up else nc)),
+                             qt if up else wide, r0, r1, r2, r3, w0, w1, w2, w3, m)
+                    if more:
+                        s0, s1, s2, s3 = (shift(sums, 8 * r0 * more), shift(sums, 8 * r1 * more), shift(sums, 8 * r2 * more),
+                                          shift(sums, 8 * r3 * more))
+                        for j in range(more):
+                            f = others[first_more + j]
+                            if f >= least:
+                                store(dst, 8 * f, load8(dst, 8 * f) + w0 * load8(s0, 8 * j) + w1 * load8(s1, 8 * j)
+                                      + w2 * load8(s2, 8 * j) + w3 * load8(s3, 8 * j))
                 swap(shift(L, u), 0)
-    return buf_.size + map_.size + room_.size + index_.size  # numba frees arrays after their last use, pointers or not
+    return buf_.size + map_.size + room_.size + index_.size + sums_.size  # numba frees arrays after their last use, pointers or not
 
 
 @inline
-def add_row(dst, src, w, lowest, own, n, first, to, unknown, share):
-    """dst += w * src for the n functions or pulses from row `first` of T on, of which the first `own` are unknowns of their
-    own. src is empty for unknowns below lowest: their places belong to other rows."""
-    if own:
-        u = unknown[to[first]]
-        for m in range(max(lowest - u, 0), own):
-            store(dst, 8 * (u + m), load8(dst, 8 * (u + m)) + w * load8(src, 8 * m))
-    for m in range(own, n):
+def gather(dst, src, to, at, share, first, m0, m1):
+    """Adds the columns m0 to m1 of a row, functions or pulses with the rows first + m of T, to those of their unknowns."""
+    for m in range(m0, m1):
+        v = load8(src, 8 * m)
         for e in range(to[first + m], to[first + m + 1]):
-            u = unknown[e]
-            if u >= lowest:
-                store(dst, 8 * u, load8(dst, 8 * u) + (w * share[e]) * load8(src, 8 * m))
+            store(dst, 8 * at[e], load8(dst, 8 * at[e]) + share[e] * v)
+
+
+@inline
+def add4(dst, m0, m1, src, wide, r0, r1, r2, r3, w0, w1, w2, w3, count):
+    """dst += the rows r0 to r3 of src, each times its w, the columns m0 to m1."""
+    s0, s1, s2, s3 = shift(src, 8 * r0 * wide), shift(src, 8 * r1 * wide), shift(src, 8 * r2 * wide), shift(src, 8 * r3 * wide)
+    if count == 1:
+        for m in range(8 * m0, 8 * m1, 8):
+            store(dst, m, load8(dst, m) + w0 * load8(s0, m))
+    else:
+        for m in range(8 * m0, 8 * m1, 8):
+            store(dst, m, load8(dst, m) + w0 * load8(s0, m) + w1 * load8(s1, m) + w2 * load8(s2, m) + w3 * load8(s3, m))
 
 
 @jit
@@ -460,14 +525,15 @@ def product(Y, start, counter, N, x_, y_):
 
 
 @jit
-def facing(X, weight, P, fn, g, h, m, first, counter, A):
+def facing(X, weight, P, fn, g, h, m, to, unknown, share, counter, A):
     """Matrix A, x and y of every point as rows, times the weight of the point: twice the tangential magnetic field that
-    the m functions fn (columns from first on) on the triangles P make at the points X, h away from their plane. This is
-    their current averaged with the weight h / (2 pi R^3): exact, from the solid angle of the triangle and the logarithms
-    of its sides, for eight points at once."""
-    n = len(X)
-    x_, y_, wx_, wy_ = np.empty(8), np.empty(8), np.empty(8), np.empty(8)
-    x, y, wx, wy = pointer(x_), pointer(y_), pointer(wx_), pointer(wy_)
+    the m functions fn on the triangles P make at the points X, h away from their plane, added to the columns of the
+    unknowns that the functions belong to (to, unknown, share: a sparse matrix by rows). This is their current averaged with
+    the weight h / (2 pi R^3): exact, from the solid angle of the triangle and the logarithms of its sides, for eight
+    points at once."""
+    n, wide = len(X), A.shape[1]
+    x_, y_, f_, u_ = np.empty(8), np.empty(8), np.empty(16 * m + 16), np.empty(16 * wide)
+    x, y, f, u = pointer(x_), pointer(y_), pointer(f_), pointer(u_)
     while True:
         i0 = 8 * take(pointer(counter), 1)
         if i0 >= n:
@@ -475,30 +541,35 @@ def facing(X, weight, P, fn, g, h, m, first, counter, A):
         for k in range(8):
             x[k], y[k] = X[min(i0 + k, n - 1), 0], X[min(i0 + k, n - 1), 1]
         x8, y8 = load8(x, 0), load8(y, 0)
+        f_[:], u_[:] = 0, 0
         for t in range(len(P)):
             ax, ay, bx, by, cx, cy = P[t, 0, 0], P[t, 0, 1], P[t, 1, 0], P[t, 1, 1], P[t, 2, 0], P[t, 2, 1]
             area = ((bx - ax) * (cy - ay) - (by - ay) * (cx - ax)) / 2
-            u, v = ax - x8, ay - y8
-            Ra = sqrt8(u * u + v * v + h * h)
-            u, v = bx - x8, by - y8
-            Rb = sqrt8(u * u + v * v + h * h)
-            u, v = cx - x8, cy - y8
-            Rc = sqrt8(u * u + v * v + h * h)
+            v, w = ax - x8, ay - y8
+            Ra = sqrt8(v * v + w * w + h * h)
+            v, w = bx - x8, by - y8
+            Rb = sqrt8(v * v + w * w + h * h)
+            v, w = cx - x8, cy - y8
+            Rc = sqrt8(v * v + w * w + h * h)
             _, _, _, u0, w0, f0, F0, x0, y0 = side(ax, ay, bx, by, Ra, Rb, h, x8, y8)
             _, _, _, u1, w1, f1, F1, x1, y1 = side(bx, by, cx, cy, Rb, Rc, h, x8, y8)
             _, _, _, u2, w2, f2, F2, x2, y2 = side(cx, cy, ax, ay, Rc, Ra, h, x8, y8)
             w = solid(u0, w0, f0, u1, w1, f1, u2, w2, f2)
             sx, sy = x8 * w - h * (y0 * F0 + y1 * F1 + y2 * F2), y8 * w + h * (x0 * F0 + x1 * F1 + x2 * F2)
             for j in range(3):
-                f = fn[t, j]
-                if f < m:
-                    a = g[t, j] / (4 * np.pi * area)
-                    store(wx, 0, a * (sx - P[t, j, 0] * w))
-                    store(wy, 0, a * (sy - P[t, j, 1] * w))
-                    for k in range(min(8, n - i0)):
-                        A[2 * (i0 + k), first + f] += weight[i0 + k] * wx[k]
-                        A[2 * (i0 + k) + 1, first + f] += weight[i0 + k] * wy[k]
-    return x_.size + y_.size + wx_.size + wy_.size
+                a, k = g[t, j] / (4 * np.pi * area), 16 * fn[t, j]
+                store(f, k, load8(f, k) + a * (sx - P[t, j, 0] * w))
+                store(f, k + 8, load8(f, k + 8) + a * (sy - P[t, j, 1] * w))
+        for j in range(m):
+            for e in range(to[j], to[j + 1]):
+                k, a = 16 * unknown[e], share[e]
+                store(u, k, load8(u, k) + a * load8(f, 16 * j))
+                store(u, k + 8, load8(u, k + 8) + a * load8(f, 16 * j + 8))
+        for k in range(min(8, n - i0)):
+            for j in range(wide):
+                A[2 * (i0 + k), j] += weight[i0 + k] * u[16 * j + k]
+                A[2 * (i0 + k) + 1, j] += weight[i0 + k] * u[16 * j + 8 + k]
+    return x_.size + y_.size + f_.size + u_.size
 
 
 @jit

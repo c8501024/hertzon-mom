@@ -42,7 +42,9 @@ from .symsolve import SymFactor
 ETA0 = MU0 * C0
 GRID = 1e-9                                      # m, points closer than this are one
 PATTERNS = 4                                     # frequencies of a band whose patterns give those in between
-NEAR, MID = 2.5, 1.2                             # pairs further apart than this times their longest side: see boardfill
+KEEP = 1e-8                                      # part of the solutions of a sweep that is left out for power and far field
+ROUND = 2e-7                                     # of the size of the diagonal: errors of a matrix in single precision
+NEAR, MID = 2.5, 1.2                             # pairs further apart than this times their size: see boardfill.work
 gauss = functools.lru_cache(None)(np.polynomial.legendre.leggauss)
 _a, _b, _u, _v = 0.470142064105115, 0.101286507323456, 0.132394152788506, 0.125939180544827  # degree 5
 Q7 = np.array([[1 / 3] * 3, [1 - 2 * _a, _a, _a], [_a, 1 - 2 * _a, _a], [_a, _a, 1 - 2 * _a], [1 - 2 * _b, _b, _b],
@@ -135,8 +137,10 @@ class Elements:
         r28[:, :, :28] = (many - c[:, None]).transpose(0, 2, 1)
         w = np.zeros(40, np.float32)
         w[:7], w[8:36] = w7, w28
-        self.packed = [np.asarray(x, float).ravel() for x in (c, d, H, P, S)] + [
-            r7.ravel(), r28.astype(np.float32).ravel(), r28.ravel(), self.fn.ravel(), np.asarray(g, float).ravel(), w]
+        x = np.concatenate([c[:, None] - P, np.asarray(g)[:, :, None] / 2], 2)  # as in boardfill.work
+        self.packed = [np.asarray(x, float).ravel() for x in (c, d, H, P)] + [
+            S.astype(np.float32).ravel(), r7.ravel(), r28.astype(np.float32).ravel(), r28.ravel(), self.fn.ravel(),
+            x.astype(np.float32).ravel(), w]
 
     @classmethod
     def pieces(cls, A, B, n=0, f=None, g=None):
@@ -161,40 +165,87 @@ class Elements:
 
 
 class Star:
-    """The metal around a via on one sheet: flat triangles from its centre to a polygon with as many corners, at any distance.
-    They carry the usual functions of large triangles, and one more function per side of the via, whose current flows
-    in from there and thins out with the distance. A web of small triangles in them serves for the integrals.
+    """The metal around a via on one sheet: flat triangles from its centre to a polygon with as many corners, at any
+    distance. They carry the usual functions of large triangles, and one more function per side of the via, whose current
+    flows in from there and thins out with the distance. A web of small triangles in them serves for the integrals.
 
     centre: number of a vertex, web (lines around the via, corners): vertices, the first line is the side of the via, the
-    last one the polygon. cut: number of its first cut (Part), None where the via does not touch the sheet."""
+    last one the polygon. mid (lines - 1, corners): a vertex in the middle of every mesh of the web, where its four
+    triangles meet. A current that spreads from a via gets 6 % too much energy from this with eight corners and lines 2.5
+    times as far out as the last one, but 13 % with the same number of triangles in meshes cut along one diagonal.
+    cut: number of the first cut (Part) of the via, None where it does not touch the sheet."""
 
-    def __init__(self, centre, web, cut=None):
-        self.centre, self.web, self.cut = centre, web, cut
+    def __init__(self, centre, web, mid, cut=None):
+        self.centre, self.web, self.mid, self.cut = centre, web, mid, cut
+        self.next = np.roll(np.arange(web.shape[1]), -1)
+
+    def meshes(self):
+        """Corners of the meshes of the web, (lines - 1, corners) each, so that they and the middle make the triangles
+        (corner, next one, middle)."""
+        w, k = self.web, self.next
+        return w[:-1], w[1:], w[1:, k], w[:-1, k]
 
     def triangles(self):
-        c, w = np.broadcast_to(self.centre, self.web.shape[1]), self.web
-        k, out = np.roll(np.arange(w.shape[1]), -1), []
-        out.append(np.stack([c, w[0], w[0, k]], 1))
-        for j, (p, s) in enumerate(zip(w[:-1], w[1:])):
-            q, r = p[k], s[k]
-            one = (np.arange(len(k)) + j) % 2 == 0  # the diagonals alternate
-            out += [np.where(one, [p, r, q], [p, s, q]).T, np.where(one, [p, s, r], [q, s, r]).T]
-        return np.concatenate(out)
+        a, w = self.meshes(), self.web[0]
+        inside = np.stack([np.full(len(w), self.centre), w, w[self.next]], 1)
+        return np.concatenate([inside] + [np.stack([x, y, self.mid], 2).reshape(-1, 3) for x, y in zip(a, a[1:] + a[:1])])
 
     def edges(self):
-        """Edges inside the sectors, without the sides of the via: from, to, sector, line around the via that they begin at, and
-        the third corner of the triangle on their left side where they are diagonals (else -1). To their right
-        lies the outside or the next triangle."""
-        w = self.web
-        n = w.shape[1]
-        i, k, out = np.arange(n), np.roll(np.arange(n), -1), []
-        for j in range(1, len(w) - 1):
-            out.append((w[j], w[j, k], i, np.full(n, j), np.full(n, -1)))
-        for j in range(len(w) - 1):
-            one = (i + j) % 2 == 0
-            out.append((np.where(one, w[j], w[j + 1]), np.where(one, w[j + 1, k], w[j, k]), i, np.full(n, j),
-                        np.where(one, w[j, k], w[j])))
-        return [np.concatenate(x) for x in zip(*out)]
+        """The edges inside the polygon but for the sides of the via, from and to, (., corners) each: the lines from the
+        centre to the corners, the lines around the via, those from the corners of every mesh to its middle."""
+        w, k = self.web, self.next
+        out = np.concatenate([np.broadcast_to(self.centre, (1, len(k))), w])
+        return [(out[:-1], out[1:]), (w[1:-1], w[1:-1, k]), *((x, self.mid) for x in self.meshes())]
+
+    def shares(self, v, side, first, half):
+        """Shares of unknowns and of the currents over the cuts in the functions of the web, two lists of (functions,
+        numbers, shares), and a third one for currents that turn around the middle of the meshes, see Part.combine.
+
+        side(a, b): function of the edge from the vertex a to b, and 1 where its current flows to the right. The unknowns
+        are the functions of the sides of the polygon and, from number first on, the current over the lines from the centre
+        to the corners, 1 A / m. half: number of the half functions (outside, inside of the via) of its sides."""
+        w, c, k, i = self.web, v[self.centre], self.next, np.arange(len(self.next))
+        T, out, turns = [], [], []
+        put = lambda to, f, n, x: to.append([np.broadcast_to(y, f.shape).ravel() for y in (f, n, x)])
+        length = lambda a, b: np.linalg.norm(v[b] - v[a], axis=-1)
+        cross = lambda a, b: a[..., 0] * b[..., 1] - a[..., 1] * b[..., 0]
+        area = lambda a, b, c: cross(v[b] - v[a], v[c] - v[a]) / 2
+        within = area(self.centre, w, w[:, k])   # of every sector up to every line
+        tip, long = v[w[-1]], length(self.centre, w[-1])
+        edge, right = side(w[-1], w[-1, k])
+
+        def large(a, b, f, sign):
+            """The functions of the large triangles over the edges from a to b with the functions f."""
+            d, m = v[b] - v[a], (v[a] + v[b]) / 2
+            # current to the right for the function of a side of length l opposite to p
+            flow = lambda p, l: sign * l / (2 * within[-1]) * cross(m - p, d) / length(a, b)
+            put(T, f, edge, right * flow(c, length(w[-1], w[-1, k])))
+            put(T, f, first + i, -flow(tip[k], long))
+            put(T, f, first + k, flow(tip, long[k]))
+
+        lines, rings, *spokes = [(a, b, *side(a, b)) for a, b in self.edges()]
+        put(T, lines[2], first + i, -lines[3])
+        for x in (rings, *spokes):
+            large(*x)
+        a, b = w[0], w[0, k]
+        if self.cut is None:
+            large(a, b, *side(a, b))
+            return T, out, turns
+        # 1 A leaves the metal over a side of the via: the charge density is the same all over the large triangle
+        share, n = within / within[-1], self.cut + i
+        a_, b_, f, s = rings
+        put(out, f, n, (share[1:-1] - 1) * s / length(a_, b_))
+        # what comes through the inner side of a mesh parts evenly, plus a current around its middle, see Part.combine
+        p = self.meshes()
+        t = [area(x, y, self.mid) / within[-1] for x, y in zip(p, p[1:] + p[:1])]
+        even = (share[:-1] - 1 + t[3]) / 2
+        for (a_, b_, f, s), flow in zip(spokes, (even, even + t[0], -even - t[2], -even)):
+            put(out, f, n, flow * s / length(a_, b_))
+            put(turns, f, np.arange(f.size).reshape(f.shape), s / length(a_, b_))
+        for f, sign, y in zip(half(a, b), (-1, 1), (1 - share[0], share[0])):
+            put(out, f, n, y / length(a, b))
+            large(a, b, f, sign)
+        return T, out, turns
 
 
 class Part(Elements):
@@ -236,10 +287,8 @@ class Part(Elements):
             cut[on.all(0)] = k
         inside = np.zeros(len(key), bool)
         for x in stars:
-            i, j, *_ = x.edges()
-            w = np.concatenate([np.broadcast_to(x.centre, (1, x.web.shape[1])), x.web])
-            inside[find(np.concatenate([i, w[:-1].ravel(), x.web[0]]),
-                        np.concatenate([j, w[1:].ravel(), np.roll(x.web[0], -1)]))] = True
+            for a_, b_ in x.edges():
+                inside[find(a_, b_)] = True
         keep = (cut < 0) & (True if open else cnt == 2)
         k, more = np.flatnonzero(keep & ~inside), np.flatnonzero(keep & inside)
         own, nf = len(k), len(k) + len(more)
@@ -276,8 +325,7 @@ class Part(Elements):
         """T and out. find: number of the edge between two vertices, num: its function, whose current flows to the right on
         the way from the lower to the higher vertex number (up) or to the left, edges: number of edges, nf: of the first
         half function."""
-        v, own = self.v, self.own
-        T, out, n = [(np.arange(own), np.arange(own), np.ones(own))], [], own
+        T, out, turns, n = [(np.arange(self.own), np.arange(self.own), np.ones(self.own))], [], [], self.own
         half = np.full((2, edges), -1)           # numbers of the half functions outside and inside of the cuts
         done = np.zeros(len(self.cuts), bool)
         if len(self.cuts):
@@ -285,52 +333,17 @@ class Part(Elements):
             half[h['inner'].astype(int), h['edge']] = nf + np.arange(len(h['cut']))
 
         def side(a, b):
-            """Function of the edge from a to b, and 1 where its current flows to the right."""
             e = find(a, b)
             return num[e], np.where(up[e] == (a < b), 1.0, -1.0)
 
         for x in self.stars:
-            w, c = x.web, v[x.centre]
-            i = np.arange(w.shape[1])
-            k = np.roll(i, -1)
-            tip = v[w[-1]]
-            cross = lambda a, b: a[..., 0] * b[..., 1] - a[..., 1] * b[..., 0]
-            within = cross(v[w] - c, v[w[:, k]] - c) / 2  # area of every sector up to every line
-            area, long = within[-1], np.linalg.norm(tip - c, axis=1)
-            edge, right = side(w[-1], w[-1, k])      # the functions on the polygon
-
-            def coarse(a, b, i):
-                """Current to the right over the edges from a to b in the sectors i, for the functions of the large triangles:
-                unknowns and densities."""
-                d = v[b] - v[a]
-                o = np.stack([d[:, 1], -d[:, 0]], 1) / np.linalg.norm(d, axis=1)[:, None]
-                m = (v[a] + v[b]) / 2
-                side = np.linalg.norm(tip[k[i]] - tip[i], axis=1)
-                flow = lambda p, l: l / (2 * area[i]) * ((m - p) * o).sum(1)
-                return ((edge[i], right[i] * flow(c, side)), (n + i, -flow(tip[k[i]], long[i])),
-                        (n + k[i], flow(tip[i], long[k[i]])))
-
-            rim = np.concatenate([np.broadcast_to(x.centre, (1, len(i))), w])
-            f, s = side(rim[:-1].ravel(), rim[1:].ravel())
-            T.append((f, n + np.tile(i, len(w)), -s))
-            a, b, at, line, corner = x.edges()
-            f, s = side(a, b)
-            T += [(f, u, y * s) for u, y in coarse(a, b, at)]
-            a0, b0, side0 = w[0], w[0, k], np.linalg.norm(v[w[0, k]] - v[w[0]], axis=1)
-            if x.cut is None:
-                f, s = side(a0, b0)
-                T += [(f, u, y * s) for u, y in coarse(a0, b0, i)]
-            else:                                # charge density the same all over the large triangle
-                share = within[:, at] / area[at]
-                flow = share[line, np.arange(len(at))] - 1
-                flow = flow + np.where(corner < 0, 0, cross(v[b] - v[a], v[corner] - v[a]) / 2 / area[at])
-                out.append((f, x.cut + at, flow * s / np.linalg.norm(v[b] - v[a], axis=1)))
-                for z, y in ((0, 1 - within[0] / area), (1, within[0] / area)):
-                    f = half[z, find(a0, b0)]
-                    out.append((f, x.cut + i, y / side0))
-                    T += [(f, u, y * (2 * z - 1)) for u, y in coarse(a0, b0, i)]
-                done[x.cut + i] = True
-            n += len(i)
+            parts = x.shares(self.v, side, n, lambda a, b: half[:, find(a, b)])
+            for to, more in zip((T, out), parts):
+                to += more
+            turns.append(parts[2])
+            n += len(x.next)
+            if x.cut is not None:
+                done[x.cut:x.cut + len(x.next)] = True
         if len(self.cuts):
             o = np.lexsort((h['inner'], h['edge']))  # pairs of halves of one edge: outer, inner
             o = o[~done[h['cut'][o]]]
@@ -343,6 +356,22 @@ class Part(Elements):
         build = lambda x, m: sparse.csr_matrix((np.concatenate([y[2] for y in x]), (
             np.concatenate([y[0] for y in x]), np.concatenate([y[1] for y in x]))), (self.n, m))
         self.T, self.out = build(T, n), build(out, len(self.cuts)) if out else None
+        turns = [build(x, x[0][1].max() + 1) for x in turns if x]
+        if turns:                                # as much of them as makes the energy least
+            C, G = sparse.hstack(turns).tocsr(), self.gram()
+            self.out -= C @ (sparse.diags(1 / (C.T @ G @ C).diagonal()) @ (C.T @ G @ self.out))
+
+    @functools.cached_property
+    def spots(self):
+        """Centres and areas of the places where the loss takes the field of the other sheets: the triangles, but in the
+        stars the meshes of the web, four triangles each."""
+        at = np.full(len(self.v), -1)
+        mid = np.concatenate([x.mid.ravel() for x in self.stars] + [np.zeros(0, int)])
+        at[mid] = np.arange(len(mid))
+        k = at[self.t].max(1)
+        k = np.where(k < 0, len(mid) + np.cumsum(k < 0) - 1, k)
+        area = np.bincount(k, self.area)
+        return np.stack([np.bincount(k, self.area * x) for x in self.c.T], 1) / area[:, None], area
 
     def again(self):
         """The same triangles for further currents: a copy with functions of its own."""
@@ -586,7 +615,17 @@ class Board:
         kernels = list(dict.fromkeys(x[2] for x in pairs))
         number = {id(p): i for i, p in enumerate(parts)}
         start = np.cumsum([0] + [p.nt for p in parts])
-        info = np.array([[s, p.nt, p.n, p.own, p.first, p.pulse, p.nt * (p in self.around)] for s, p in zip(start, parts)])
+        T, others, places, info = self.T, [], np.zeros(self.T.nnz, np.int32), []
+        for s, p in zip(start, parts):           # the unknowns that only have shares in the functions and pulses of a part
+            own, z = p.nt * (p in self.around), isinstance(p, Part) and p not in self.around
+            on = [slice(T.indptr[p.first + p.own], T.indptr[p.first + p.n])] if p.n else []
+            on += [slice(T.indptr[p.pulse + own], T.indptr[p.pulse + p.nt])] if not z and p.n == 0 else []
+            x = np.unique(np.concatenate([T.indices[k] for k in on] + [np.zeros(0, int)]))
+            for k in on:
+                places[k] = np.searchsorted(x, T.indices[k])
+            info.append([s, p.nt, p.n, p.own, p.first, p.pulse, own, sum(map(len, others)), len(x)])
+            others.append(x)
+        info = np.array(info)
         # all tables in one array
         data, heights, at, o, oh = [], [], {}, 0, 0
         for names, t in zip(kernels, _POOL.map(self.K.table, kernels)):
@@ -599,12 +638,11 @@ class Board:
         s = [np.arange(0, p[0].nt, fill.CHUNK) for p in pairs]
         chunks = np.concatenate([np.stack([np.full(len(s), k), s, np.minimum(s + fill.CHUNK, p[0].nt)], 1)
                                  for k, (s, p) in enumerate(zip(s, pairs))])
-        wide = max(p.n + 1 + p.nt for p in parts) + 64
-        T = self.T
-        threads(fill.work, self.Y, self.start, self.low, T.indptr, T.indices, T.data.astype(np.float32),
-                np.zeros(T.shape[1], np.int32), counter(), chunks, info, blocks,
+        wide = max(p.n + 1 + p.nt for p in parts)
+        threads(fill.work, self.Y, self.start, self.low, T.indptr, T.indices, T.data.astype(np.float32), places,
+                np.concatenate(others).astype(np.int64), np.zeros(T.shape[1], np.int32), counter(), chunks, info, blocks,
                 *(np.concatenate(x) for x in zip(*(p.packed for p in parts))), np.concatenate(data),
-                np.concatenate(heights), 1 / self.K.du, NEAR, MID, 33 * wide + 8 * wide, wide)
+                np.concatenate(heights), 1 / self.K.du, NEAR, MID, wide)
 
     def entries(self, a, b):
         """Entries (a, b) of the matrix, a <= b: the four frequencies as a further axis."""
@@ -627,36 +665,35 @@ class Board:
         when it is alone, all of it on the inner side in a wide line above its ground. What a side carries more than half is
         the magnetic field of the currents in the other sheets, which adds to the loss of each sheet as much as a current of
         twice this size, half on each side, has."""
-        z, wide = self.layers.z, self.T.shape[1] - self.N
+        z, N, y = self.layers.z, self.N, -self.fs * self.zs / 2
         for i, p in self.sheets.items():
-            others = [(j, q) for j, q in self.sheets.items() if j != i]
-            A, at = np.zeros(((p.nt + 1) // 2 * 4, sum(q.n for _, q in others)), np.float32), 0
-            for j, q in others:
-                threads(fill.facing, p.c, np.sqrt(p.area) * np.sign(i - j), q.P, q.fn, q.g, abs(z[i] - z[j]), q.n, at,
+            others = [(abs(z[i] - z[j]), np.sign(i - j), q, self.T[q.first:q.first + q.n])
+                      for j, q in self.sheets.items() if j != i]
+            on = np.unique(np.concatenate([T.indices for *_, T in others]))
+            c, area = p.spots
+            A, at = np.zeros(((len(c) + 1) // 2 * 4, len(on)), np.float32), np.zeros(self.T.shape[1], np.int64)
+            at[on] = np.arange(len(on))
+            for h, sign, q, T in others:
+                threads(fill.facing, c, np.sqrt(area) * sign, q.P, q.fn, q.g, h, q.n, T.indptr, at[T.indices], T.data,
                         counter(), A)
-                at += q.n
-            self.facing.append((A, np.concatenate([np.arange(q.first, q.first + q.n) for _, q in others])))
-        T = self.T[:, self.N:]
-        H, y = self.faced(T.toarray()), -self.fs * self.zs / 2
-        self.R[:, :wide] += y[:, None, None] * (self.T[:, :self.N].T @ H).T
-        self.D[:, :wide, :wide] += y[:, None, None] * (T.T @ H)
+            self.facing.append((A, on))
+        H = self.faced(np.eye(self.T.shape[1])[:, N:])  # of the walls that are ports
+        self.R[:, :H.shape[1]] += y[:, None, None] * H[:N].T
+        self.D[:, :H.shape[1], :H.shape[1]] += y[:, None, None] * H[N:]
 
-    def faced(self, C):
-        """Coefficients C of all functions (one column per solution) times the matrices A^T A of face."""
-        out = np.zeros(C.shape, complex)
-        for k in range(0, C.shape[1], BLOCK):
-            c = C[:, k:k + BLOCK]
-            x = np.zeros((self.M, 2, BLOCK), np.float32)
-            x[:, 0, :c.shape[1]], x[:, 1, :c.shape[1]] = c.real, c.imag
-            for A, rows in self.facing:
-                y = summed(fill.squared, (len(rows), 2, BLOCK), np.float32, A, counter(), x[rows])
-                out[rows, k:k + BLOCK] += (y[:, 0] + 1j * y[:, 1])[:, :c.shape[1]]
+    def faced(self, x):
+        """The unknowns and the currents of the walls that are ports, x (one column per solution), times the matrices A^T A of
+        face."""
+        out = np.zeros(x.shape, complex)
+        for k in range(0, x.shape[1], BLOCK):
+            c = x[:, k:k + BLOCK]
+            m = c.shape[1]
+            v = np.zeros((len(x), 2, BLOCK), np.float32)
+            v[:, 0, :m], v[:, 1, :m] = c.real, c.imag
+            for A, on in self.facing:
+                y = summed(fill.squared, (len(on), 2, BLOCK), np.float32, A, counter(), v[on])
+                out[on, k:k + BLOCK] += (y[:, 0] + 1j * y[:, 1])[:, :m]
         return out
-
-    def coefficients(self, x, drive):
-        """Coefficients of all functions (last axis) from those of the unknowns x and the drives of the ports."""
-        x = np.concatenate([x, drive[..., :self.T.shape[1] - self.N]], -1)
-        return (self.T @ x.reshape(-1, x.shape[-1]).T).T.reshape(*x.shape[:-1], self.M)
 
     # ---- sweep ----
     @property
@@ -677,8 +714,8 @@ class Board:
         y = summed(fill.product, (N, BLOCK, 8), float, self.Y, self.start, counter(), N, u)[:, :m]
         y = y[..., :NF] + 1j * y[..., NF:]
         if self.facing:
-            T = self.T[:, :N]
-            y += (T.T @ self.faced(T @ x))[:, :, None] * (-self.fs * self.zs / 2)
+            x = np.concatenate([x, np.zeros((self.T.shape[1] - N, m))])
+            y += self.faced(x)[:N, :, None] * (-self.fs * self.zs / 2)
         return self.scale[:, None, None] * y
 
     def factorize(self, pivot=False):
@@ -712,11 +749,12 @@ class Board:
         g, one = g * c[:, None] * c, np.eye(self.ports)
         return np.linalg.solve(one + g * self.sign, g - np.diag(self.sign))
 
-    def sweep(self, f, z0=50.0, tol=2e-4, most=80):
+    def sweep(self, f, z0=50.0, tol=2e-4, most=None):
         """S-parameters (len(f), P, P) over f, referred to z0 (one or one per port). Every step adds up to BLOCK solutions
         of the preconditioner to the reduced basis, for the vectors that make up most of the residuals at all frequencies
-        and ports, until the estimated error of S is below tol."""
+        and ports, until the estimated error of S is below tol, or with `most` solutions (80, with many ports 10 for each)."""
         P, N, f = self.ports, self.N, np.asarray(f, float)
+        most = most or max(80, 10 * P)
         z0 = np.broadcast_to(np.asarray(z0, float), P)
         R = self.R * self.scale
         if self.solve is None:
@@ -729,9 +767,9 @@ class Board:
         E = np.zeros((NF * (P + most),) * 2, complex)
         E[:NF * P, :NF * P] = D[:, :NF * P].conj().T @ D[:, :NF * P]
         A, Q = np.zeros((NF, most, most), complex), np.zeros((NF, P, most), complex)
-        X, y, n, error = np.zeros((F, P, 0), complex), np.zeros((F, P, P), complex), 0, np.inf
+        X, y, n = np.zeros((F, P, 0), complex), np.zeros((F, P, P), complex), 0
         load = np.einsum('fa,qp->fqap', W, np.eye(P)).reshape(F, P, -1)  # which columns of D make the right side
-        while True:
+        while n < most:
             # the residuals of all frequencies and ports are the columns of D[:, :k] @ c
             c = np.concatenate([load, np.einsum('fqn,fa->fqna', X, W).reshape(F, P, -1)], 2)
             k = c.shape[2]
@@ -744,8 +782,8 @@ class Board:
             x = self.solve(r)
             if n:                                # second-order estimate of the error left
                 left = (c.T @ (D[:, :k].T @ x)).reshape(F, P, m) @ (s[:m, None] * v).reshape(m, F, P).transpose(1, 0, 2)
-                error = abs(self.scattering(y - left, W, g, z0) - self.scattering(y, W, g, z0)).max()
-                if error < tol or n == most:
+                error = abs(self.scattering(y - left, W, g, z0) - self.scattering(y, W, g, z0)).max((1, 2))
+                if error.max() < tol:
                     break
             q, T = np.linalg.qr(x)
             for _ in range(2 if n else 0):
@@ -763,9 +801,20 @@ class Board:
             A[:, :n, n - m:n] = (V[:, :n].T @ D[:, new]).reshape(n, m, NF).transpose(2, 0, 1)
             A[:, n - m:n, :n] = A[:, :n, n - m:n].transpose(0, 2, 1)
             X, y = self.reduced(W, A[:, :n, :n], Q[..., :n])
-        self.f, self.steps, self.error, self.V, self.z0 = f, n, error, self.scale[:, None] * V[:, :n], z0
-        self.x, y = self.reduced(self.weights(f), A[:, :n, :n], Q[..., :n])  # (frequencies, ports, basis)
-        self.s = self.scattering(y, self.weights(f), f, z0)
+        self.f, self.steps, self.z0, w = f, n, z0, self.weights(f)
+        x, y = self.reduced(w, A[:, :n, :n], Q[..., :n])  # (frequencies, ports, basis)
+        self.s = self.scattering(y, w, f, z0)
+        # elements of the matrix are off by ROUND of the diagonal ones, which are 1 here: too much for the currents in
+        # closed loops at a low frequency, whose elements are smaller by the square of the frequency
+        k, at = np.argsort(g), np.argsort(f)[::-1][np.unique(np.linspace(0, len(f) - 1, 13).astype(int))]
+        p = abs(x[at] @ V[:, :n].T) ** 2
+        p = ROUND * np.sqrt(p @ p.transpose(0, 2, 1))
+        p = np.max([abs(self.scattering(y[at] + d, w[at], f[at], z0) - self.s[at]).max((1, 2)) for d in (p, 1j * p)], 0)
+        self.error = np.maximum(np.interp(f, g[k], error[k]), np.interp(-f, -f[at], np.maximum.accumulate(p)))
+        # the solutions need fewer vectors than the way to them
+        u, s, v = np.linalg.svd(x.reshape(-1, n), full_matrices=False)
+        k = max((s > KEEP * s[0]).sum(), 1)
+        self.x, self.V = (u[:, :k] * s[:k]).reshape(*x.shape[:2], k), self.scale[:, None] * (V[:, :n] @ v[:k].T)
         return self.s
 
     @staticmethod
@@ -782,10 +831,13 @@ class Board:
         return c[:, None] * (np.eye(self.ports) - self.sign[:, None] * self.s)
 
     def basis(self):
-        """Coefficients of all functions for every vector of the reduced basis and for the ports alone (last axis)."""
-        n, P = self.V.shape[1], self.ports
-        return np.concatenate([self.coefficients(self.V.T, np.zeros((n, P))),
-                               self.coefficients(np.zeros((P, self.N)), np.eye(P))]).T
+        """Unknowns and the currents of the walls that are ports for every vector of the reduced basis and for the ports
+        alone (last axis). T times this: coefficients of all functions."""
+        n, wide = self.V.shape[1], self.T.shape[1] - self.N
+        out = np.zeros((self.T.shape[1], n + self.ports), complex)
+        out[:self.N, :n] = self.V
+        out[self.N:, n:n + wide] = np.eye(wide)
+        return out
 
     def shares(self, k=slice(None)):
         """The solutions at the frequencies k of the sweep as sums of basis: (f, driven port, last axis of basis), for
@@ -795,7 +847,7 @@ class Board:
 
     def solution(self, k=slice(None)):
         """Coefficients of all functions (f, driven port, functions) for 1 W offered to the driven port."""
-        return self.shares(k) @ self.basis().T
+        return self.shares(k) @ (self.T @ self.basis()).T
 
     def sources(self, k, ports):
         """What radiates at the frequencies k of the sweep for 1 W offered to each of the ports, for far_fields: the
@@ -814,7 +866,7 @@ class Board:
     @functools.cached_property
     def radiating(self):
         """What radiates for every vector of the basis (last axis), for pattern."""
-        C, layers = self.basis(), self.layers
+        C, layers = self.T @ self.basis(), self.layers
         own = [(i, p, p.currents(C)) for i, p in self.sheets.items()]
         up = [(p, layers.N + 1 + r, p.currents(C)) for r, q in enumerate(self.around) for p in (q, q.rim)]
         out = dict(h=layers.h, er=layers.er)
@@ -874,8 +926,8 @@ class Board:
         """Power lost in the metal (f, driven port), as in radiated."""
         if not self.lossy:
             return np.zeros((len(self.f), self.ports))
-        C, X = self.basis(), self.shares()
-        G = C.conj().T @ self.faced(C) if self.facing else 0
+        B, X = self.basis(), self.shares()
+        C, G = self.T @ B, B.conj().T @ self.faced(B) if self.facing else 0
         for p in self.metal:
             c = C[p.first:p.first + p.n]
             G = G + c.conj().T @ (p.gram() @ c)
@@ -960,7 +1012,12 @@ def pattern(src, f, theta, phi, soft):
     w, layers = 2 * np.pi * f, Layers(src['h'], src['er'])
     k0, N, z = w / C0, layers.N, layers.z
     s, c = np.clip(np.sin(theta), 1e-6, 1 - 1e-9)[:, None], np.cos(theta)[:, None]
-    ux, uy, k = np.cos(phi)[:, None], np.sin(phi)[:, None], k0 * s
+    ux, uy = np.cos(phi)[:, None], np.sin(phi)[:, None]
+    # above and below the board, two directions have the same sums over the currents
+    _, one, same = np.unique(np.round(np.concatenate([s * ux, s * uy], 1), 12), axis=0, return_index=True,
+                             return_inverse=True)
+    same, up, s, ux, uy = same.reshape(-1), s, s[one], ux[one], uy[one]
+    k = k0 * s
     K = np.concatenate([k * ux, k * uy], 1)
     phase = wave(k0 * c * (z[:-1] + z[1:]) / 2) * np.sinc(k0 * c * layers.h / (2 * np.pi))  # mean over every layer
     Ju, Jv = 0, 0                                # sums of the currents along and across the direction and upwards
@@ -981,18 +1038,18 @@ def pattern(src, f, theta, phi, soft):
             V = V - 1j * k[:, None] * volt[0, inv, :N, i][:, :, None] * u[:, None]
             if name not in around:                   # the ring only cancels the layers, see bare
                 e = wave(k0 * c * z[i])
-                Ju, Jv = Ju + e * u, Jv + e * (ux * y - uy * x)
+                Ju, Jv = Ju + e * u[same], Jv + e * (ux * y - uy * x)[same]
     Jz = 0
     for n, name in enumerate(ups, N):
         p, x, weight = src[name]
         x = wave(K @ p.T) @ x
         V = V + more[0, inv, :N, n][:, :, None] * x[:, None]
-        Jz = Jz + (phase @ (weight * layers.h))[:, None] * x
-    Jz = Jz + 1j * w * EPS0 * np.einsum('di,din->dn', phase * (layers.er - 1), V)
+        Jz = Jz + (phase @ (weight * layers.h))[:, None] * x[same]
+    Jz = Jz + 1j * w * EPS0 * np.einsum('di,din->dn', phase * (layers.er - 1), V[same])
     if 'bare' in src:
         p, x = src['bare']
         e, mean = wave(K @ p.T), phase @ layers.h[:, None] / z[-1]
         x, y = e @ x[:, 0], e @ x[:, 1]
-        Ju, Jv = Ju + mean * (ux * x + uy * y), Jv + mean * (ux * y - uy * x)
+        Ju, Jv = Ju + mean * (ux * x + uy * y)[same], Jv + mean * (ux * y - uy * x)[same]
     a = -1j * k0 * ETA0 / (4 * np.pi)
-    return a * (c * Ju - s * Jz), a * Jv
+    return a * (c * Ju - up * Jz), a * Jv

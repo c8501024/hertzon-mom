@@ -166,7 +166,7 @@ def test_a_port_turned_around_and_metal_on_the_underside_only():
     a, b = geo['ports']
     S, T = (BoardModel({**geo, 'ports': [a, p]}, 4.4, 0.02, fmax=2e9).sweep([1e9], power=False).s[0]
             for p in (b, {**b, 'invert': True}))
-    assert abs(T - S * [[1, -1], [-1, 1]]).max() < 1e-6
+    assert abs(T - S * [[1, -1], [-1, 1]]).max() < 1e-5
     dipole = dict(h=0.8 * MM, board=box(0, 0, 60 * MM, 10 * MM), polys=[],
                   ports=[{'name': '1', 'ref': [29.5 * MM, 5 * MM], 'dir': [1, 0], 'width': 2 * MM, 'gap': 1 * MM}])
     arms = [box(5 * MM, 4 * MM, 29.5 * MM, 6 * MM), box(30.5 * MM, 4 * MM, 55 * MM, 6 * MM)]

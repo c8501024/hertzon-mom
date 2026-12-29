@@ -15,6 +15,7 @@ from .boardmesh import LEVELS, Layout, layered
 from .solver import _free_memory
 
 REACH = 1.7                                      # half of the phase (rad) across the board that one band may change by
+UNSURE = 5e-3                                    # estimated error of S from which on the log says so
 
 
 class BoardModel:
@@ -81,9 +82,11 @@ class BoardModel:
             out.append((mid - half, mid + half))
         return out
 
-    def sweep(self, freqs, z0=50.0, power=True, tol=None, log=None):
+    def sweep(self, freqs, z0=50.0, power=True, tol=None, log=None, warn=None):
         """Solves at the frequencies (Hz). z0: reference impedance, one or one per port. power=False: S only, which is
-        faster. tol: error of S allowed in the solution, by default 2e-4, with power 1e-6. Returns a BoardSweep."""
+        faster. tol: error of S allowed in the solution, by default 2e-4, with power 1e-6. log is called with lines about
+        the progress, warn (by default log) with those about results that may be wrong. Returns a BoardSweep."""
+        warn = warn or log
         f = np.atleast_1d(np.asarray(freqs, float))
         if self.layout is None:
             self.fmax = f.max()
@@ -102,12 +105,12 @@ class BoardModel:
                     continue
                 ring = o.ring(lo, hi)
                 own = list(o.sheets.values())
-                M = o.unknowns(ring)
-                need = M * M * 32.0
-                if self.copper and len(own) > 2:
-                    need += sum(8.0 * p.nt * (sum(q.n for q in own) - p.n) for p in own)
+                N, metal = o.unknowns(ring), o.unknowns()
+                need = 25.0 * N * N              # half of the matrix at four frequencies and its factor
+                if self.copper:                  # and the loss of the currents that face each other
+                    need += sum(8.0 * len(p.spots[1]) * (metal - p.T.shape[1]) for p in own)
                 if need > 0.9 * _free_memory():
-                    raise MemoryError('%d unknowns need %.1f GB of memory' % (M, need * 1e-9))
+                    raise MemoryError('%d unknowns need %.1f GB of memory' % (N, need * 1e-9))
                 board = Board(self.geo['h'], self.geo['er'], o.sheets, ring, nodes(lo, hi), o.walls, o.vias, self.gaps,
                               self.copper, o.bare, o.far, o.skin)
                 out.s[k] = board.sweep(f[k], z0[inside], tol or (1e-6 if power else 2e-4))[:, self.order][:, :, self.order]
@@ -115,12 +118,16 @@ class BoardModel:
                     for name, x in board.balance().items():
                         out.balance.setdefault(name, np.zeros((len(f), P)))[k] = x[:, self.order]
                 board.drop()
-                out.band[k], out.at[k] = len(out.boards), np.arange(len(k))
+                out.band[k], out.at[k], out.error[k] = len(out.boards), np.arange(len(k)), board.error
                 out.boards.append(board)
-                out.unknowns = max(out.unknowns, M)
+                out.unknowns = max(out.unknowns, N)
                 if log:
-                    log('%.4g to %.4g GHz: %d unknowns, %d solutions, %.2f s' % (lo / 1e9, hi / 1e9, M, board.steps,
+                    log('%.4g to %.4g GHz: %d unknowns, %d solutions, %.2f s' % (lo / 1e9, hi / 1e9, N, board.steps,
                                                                                  time.time() - t))
+                if warn and (bad := board.error > UNSURE).any():
+                    warn('%.4g to %.4g GHz: S may be off by %.1g, %s' % (
+                        f[k][bad].min() / 1e9, f[k][bad].max() / 1e9, board.error.max(), 'the solution has not converged'
+                        if lo * o.board.length > 0.3 * C0 else 'the frequency is too low for single precision'))
         return out
 
 
@@ -137,13 +144,14 @@ class BoardSweep:
 
     f: frequencies (Hz), s: S-parameters (f, port, driven port), names: the ports, balance: where the power goes that a
     matched source offers to a port while the other ports are matched, parts of 1, each (f, port): 'radiated' (the total
-    efficiency), 'copper', 'substrate', 'reflected', 'ports' (into the other ports)."""
+    efficiency), 'copper', 'substrate', 'reflected', 'ports' (into the other ports). error (f): estimated error of S from
+    the iteration and from single precision, which is too coarse for low frequencies; not that of the mesh."""
 
     def __init__(self, model, f, z0):
         self.model, self.f, self.z0, self.names = model, f, z0, model.names
         self.s = np.zeros((len(f), len(z0), len(z0)), complex)
         self.balance, self.boards, self.unknowns = {}, [], 0
-        self.band, self.at = np.full(len(f), -1), np.zeros(len(f), int)
+        self.band, self.at, self.error = np.full(len(f), -1), np.zeros(len(f), int), np.zeros(len(f))
 
     def _board(self, k):
         return self.boards[self.band[k]], self.at[k]
