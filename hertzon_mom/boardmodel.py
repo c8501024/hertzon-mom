@@ -102,14 +102,14 @@ class BoardModel:
                     continue
                 ring = o.ring(lo, hi)
                 own = list(o.sheets.values())
-                M = sum(p.n for p in (*own, ring)) + ring.nt
+                M = o.unknowns(ring)
                 need = M * M * 32.0
                 if self.copper and len(own) > 2:
                     need += sum(8.0 * p.nt * (sum(q.n for q in own) - p.n) for p in own)
                 if need > 0.9 * _free_memory():
                     raise MemoryError('%d unknowns need %.1f GB of memory' % (M, need * 1e-9))
                 board = Board(self.geo['h'], self.geo['er'], o.sheets, ring, (lo, (lo + hi) / 2, hi), o.walls, o.vias,
-                              self.gaps, self.copper, o.bare, o.far)
+                              self.gaps, self.copper, o.bare, o.far, o.skin)
                 out.s[k] = board.sweep(f[k], z0[inside], tol or (1e-6 if power else 2e-4))[:, self.order][:, :, self.order]
                 if power:
                     for name, x in board.balance().items():
@@ -153,7 +153,7 @@ class BoardSweep:
         `power` watts offered to a port, the others matched: nodes (m), tris, area (m^2), J (tris, 2) in A/m at the
         centroids and ComplexMag_J, as currents.surface_currents gives them (plot_currents and write_vtk draw them)."""
         board, i = self._board(k)
-        p = board.sheets[{'top': board.layers.N, 'bottom': 0}.get(sheet, sheet)]
+        p = board.sheets[board.level[{'top': -1, 'bottom': 0}.get(sheet, sheet)]]
         x, y, _ = p.currents(board.solution([i])[0, self.model.order[port]][:, None])
         J = np.concatenate([x, y], 1) / p.area[:, None] * power ** 0.5
         mag = np.sqrt((abs(J) ** 2).sum(1))

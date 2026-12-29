@@ -262,6 +262,10 @@ class Layout:
                                                  # for both sheets, with triangles larger by this factor
     CROSS = 0.5, 0.5                             # where lines cross slots: over the distance between the sheets; growth
     SLOT = 8, 20                                 # slots: narrower and longer than the wavelength over these numbers
+    SKIN = 1.0, 0.25, 5, 3e-3, 2, 0.25           # where two sheets end at the edge of the board: width and inner row over
+                                                 # the distance between the sheets, length of the triangles over it and at
+                                                 # least (m); parts of the layers between the sheets; share of the edge
+                                                 # from which on it is done
     VIA = 0.8, 2.5                               # growth of the triangles around vias; radius from line to line
 
     def __init__(self, geo, fmax, level='fast'):
@@ -316,6 +320,44 @@ class Layout:
                                                                  {g[0]: self.sheet(g[0])}).items()}
         # images of a charge that are integrated exactly although there are many: up to 0.3 triangles away
         self.far = 0.3 * self.q * self.lam / self.TOP[1] if len(groups) < len(full) else 0.0
+
+        self.rows = []                           # lines in the ring along the edge of the board
+        self.skin = self.flush()
+
+    def flush(self):
+        """The skin of the ring where two plates of metal come close to the edge of the board, over each other, and the number
+        of parts of every layer for its currents. None where there is no such place."""
+        wide, inner, long, least, n, part = self.SKIN
+        found = []
+        plates = [i for i in self.used if not self.metal[i].is_empty]
+        for i, j in zip(plates[:-1], plates[1:]):
+            d = self.z[j] - self.z[i]
+            both = self.metal[i].intersection(self.metal[j])
+            both = grown(grown(both, -2 * d), 2 * d)  # plates, not lines
+            at = self.board.boundary.intersection(both.buffer(d))
+            if at.length > 10 * d:
+                found.append((d, i, j, at))
+        h = max((x[0] for x in found), default=0)
+        found = [x for x in found if x[0] > h / 2]  # the stray field of a thin layer moves a resonance little
+        near = shapely.union_all([x[3] for x in found])
+        if near.length < part * self.board.boundary.length:
+            return None
+        parts = np.ones(self.N, int)
+        for _, i, j, _ in found:
+            parts[i:j] = n
+        band = lambda k: grown(self.board, k * h).difference(self.board)
+        size = max(long * h, least)
+        area = band(wide)
+        if near.length < 0.99 * self.board.boundary.length:
+            area = area.intersection(near.buffer(2 * wide * h, join_style=2))
+        self.rows = rings(grown(self.board, inner * h)) + rings(grown(self.board, wide * h))
+        v, t = triangulate(area, rings(grown(self.board, inner * h)), lambda p: np.full(len(p), size))
+        return Part(v, t, open=True), parts
+
+    def unknowns(self, ring):
+        """Number of matrix rows with this ring."""
+        n = sum(p.n for p in self.sheets.values()) + ring.n + ring.nt
+        return n + ((self.skin[1].sum() - 1) * (self.skin[0].n + self.skin[0].nt) if self.skin else 0)
 
     @property
     def top(self):
@@ -588,7 +630,7 @@ class Layout:
         inner = grow(q * max(self.RING[0] * h, self.lam / self.RING[1]), self.all_hot, self.RING[2], q * lam0 / self.RING[3])
         out = min(q * lam0 / self.RING[4], width / 2)
         size = lambda p: np.where(shapely.distance(self.board, shapely.points(p)) < width / 2, inner(p), out)
-        return Part(*triangulate(grown(self.board, width).difference(self.board), [], size), open=True)
+        return Part(*triangulate(grown(self.board, width).difference(self.board), self.rows, size), open=True)
 
 
 def _parts(x):

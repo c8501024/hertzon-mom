@@ -12,13 +12,16 @@ cancels the layers, which leaves a board that ends at its edge. Unknowns exist o
 - One factorisation in single precision serves the whole band: it is the preconditioner of a reduced basis whose next
   vector is always solved for at the frequency and port with the largest residual.
 - Ring (thickness of the board << wavelength): the field there is constant over the thickness, so the current, horizontal
-  and vertical, is proportional to (eps_r - 1) of each layer (Board.profile).
+  and vertical, is proportional to (eps_r - 1) of each layer (Board.profile). Where two sheets of metal end at the edge of
+  the board, the stray field between them changes its direction over the thickness: a narrow skin of the ring there has
+  further currents that differ from layer to layer (Board.profiles).
 - Vias and ports from sheet to sheet are walls of vertical current that go on in the metal sheets, so that no charge is
   left at their ends. A port may also be a gap in the metal of one sheet with a voltage across it.
 - Copper loss from the surface impedance, with the current that grows towards the real edge of the metal (Part.sharpen)
   and flows mostly on the side of a sheet that faces the current of the other ones (Board.face).
 - Radiated power from the far field of all currents, those in the metal and the polarisation of the board.
 """
+import copy
 import functools
 import os
 from concurrent.futures import ThreadPoolExecutor
@@ -204,6 +207,12 @@ class Part(Elements):
             f[:, 0], g[:, 0] = num[one], -le[i, j]
             self.rim = Elements.pieces(v[a[i, j]], v[b[i, j]], nf, f, g)
 
+    def again(self):
+        """The same triangles for further currents: a copy with matrix rows of its own."""
+        p = copy.copy(self)
+        p.rim = copy.copy(self.rim)
+        return p
+
     def gram(self):
         """Integrals of f.f' over the metal, each triangle times its weight: function numbers and values of the pairs."""
         r = self.P - self.c[:, None]
@@ -244,30 +253,37 @@ class Board:
     others ports with 1 A. gaps: further ports, each a voltage of 1 V across a gap in the metal of one sheet, as (part, its
     triangles, direction, length). copper: conductivity and thickness of the metal, None: ideal. bare: region of the board
     that is not covered with metal everywhere, for the radiated power (between two sheets the horizontal field is small). far: images of a charge up to this
-    distance are integrated exactly (Layout.far)."""
+    distance are integrated exactly (Layout.far). skin: Part along the edge of the board where the currents may differ from
+    layer to layer, and into how many parts every layer is divided for them (Layout.skin)."""
 
-    def __init__(self, h, er, sheets, ring, fs, walls=(), vias=0, gaps=(), copper=None, bare=None, far=0.0):
+    def __init__(self, h, er, sheets, ring, fs, walls=(), vias=0, gaps=(), copper=None, bare=None, far=0.0, skin=None):
         self.fs = fs = np.asarray(fs, float)
-        self.layers = layers = Layers(h, er)
+        parts = np.ones(len(np.atleast_1d(h)), int) if skin is None else np.asarray(skin[1])
+        self.level = level = np.append(0, np.cumsum(parts))  # numbers of the interfaces after the division
+        self.layers = layers = Layers(np.repeat(np.atleast_1d(h) / parts, parts), np.repeat(np.atleast_1d(er), parts))
+        sheets = {int(level[i]): p for i, p in sheets.items()}
+        walls = [Wall(int(level[w.lo]), int(level[w.hi]), w.at, w.sign) for w in walls]
         self.sheets = sheets = {i: sheets[i] for i in sorted(sheets, reverse=True)}
         self.metal, self.interfaces = list(sheets.values()), list(sheets)
         self.walls, self.vias, self.bare = list(walls), vias, bare
         self.lossy, self.facing, ns = bool(copper), [], len(walls)
         profile = self.profile() if ring else None
         self.ring = ring if profile is not None else None
-        self.rings = np.zeros((0, layers.N)) if self.ring is None else profile[None]
+        self.rings = np.zeros((0, layers.N)) if self.ring is None else self.profiles(profile, skin is not None)
+        self.around = [ring] if self.ring else []  # the parts with the currents of self.rings
+        self.around += [skin[0].again() for _ in self.rings[1:]]
         self.spans = sorted({(w.lo, w.hi) for w in walls})
         v = np.concatenate([p.v for p in (*self.metal, ring) if p])
-        self.K = Kernels(layers, fs, self.rings, self.spans, np.linalg.norm(np.ptp(v, 0)) * 1.02, far=far)
+        self.K = Kernels(layers, fs, self.rings, self.spans, np.linalg.norm(np.ptp(v, 0)) * 1.02,
+                         fine=25 if len(self.rings) > 1 else None, far=far)
         ring, at = self.ring, 0
-        for p in (*self.metal, ring):
-            if p:
-                p.first = at
-                at += p.n
-        if ring:
-            ring.pulse = at
-            at += ring.nt
-            ring.rim.first = ring.first
+        for p in (*self.metal, *self.around):
+            p.first = at
+            at += p.n
+        for p in self.around:
+            p.pulse = at
+            at += p.nt
+            p.rim.first = p.first
         self.N, self.wall = at, []
         for lo, hi in self.spans:                # the pieces of the walls: edges of the mesh of the upper sheet
             of = np.full(len(sheets[hi].cuts), -1)
@@ -285,13 +301,13 @@ class Board:
         self.Y = memory(6 * at * at + 8)
         self.fill()
         self.G = G = self.Y[:6 * at * at].reshape(at, at, 6)
-        if ring:
-            y = -1 / (2j * np.pi * EPS0) * (profile ** 2 * layers.h / (1 - layers.er + (layers.er == 1))).sum() / 2
-            k = ring.pulse + np.arange(ring.nt)
-            z = y / ring.area
+        for p, x in zip(self.around, self.rings):  # those of different profiles are orthogonal
+            y = -1 / (2j * np.pi * EPS0) * (x ** 2 * layers.h / (1 - layers.er + (layers.er == 1))).sum() / 2
+            k = p.pulse + np.arange(p.nt)
+            z = y / p.area
             G[k, k, :NF] += z.real[:, None]
             G[k, k, NF:] += z.imag[:, None]
-            self.resist(ring, np.full(NF, y))
+            self.resist(p, np.full(NF, y))
         if copper:
             gamma = np.sqrt(2j * np.pi * MU0 * fs * copper[0])
             self.zs = gamma / copper[0] / np.tanh(gamma * copper[1] / 2)  # on each side of the metal
@@ -326,6 +342,19 @@ class Board:
         mean = (x * self.layers.h).sum() / self.layers.z[-1]
         return x / mean if abs(mean) > 1e-6 else None
 
+    def profiles(self, first, more):
+        """Densities of the currents in the layers around the board: the one of the ring and, with more, those of the skin,
+        which make up any other distribution over the layers. They are orthogonal with the weight h / (eps_r - 1), so that
+        the ring and the skin, whose triangles differ, meet in the matrix only through their fields."""
+        out, x = [first], self.layers.er - 1
+        weight = np.where(x == 0, 0, self.layers.h / np.where(x == 0, 1, x))
+        for i in np.flatnonzero(x)[:-1] if more else ():
+            v = np.where(np.arange(len(x)) == i, first, 0)
+            for u in out:
+                v = v - u * (u * v * weight).sum() / (u * u * weight).sum()
+            out.append(v / abs(v).max())
+        return np.array(out)
+
     def drop(self):
         """Gives the matrices back. What a sweep has found stays, a further one is not possible."""
         release(*(self.__dict__.pop(n) for n in ('Y', 'low') if n in self.__dict__))
@@ -335,27 +364,31 @@ class Board:
 
     def fill(self):
         """All blocks of the matrix (half of it, see fill.mirror)."""
-        ring, R, own = self.ring, self.layers.N + 1, list(self.sheets.items())
+        around, R, own = list(enumerate(self.around)), self.layers.N + 1, list(self.sheets.items())
         even = self.layers.N == 1                # in one layer, horizontal and vertical currents of the ring do not couple
         pairs = []                               # p, q, kernels, symmetric, vertical currents (fill.work)
         for k, (i, p) in enumerate(own):
             for j, q in own[k:]:
                 pairs.append((p, q, (('a', j, i), ('b', j, i)), i == j, 0))
-            if ring:
-                pairs += [(p, ring, (('a', i, R), ('b', i, R), ('z', i, 0)), 0, 1), (p, ring.rim, (None, ('b', i, R)), 0, 0)]
-        if ring:
-            pairs += [(ring, ring, (('a', R, R), ('b', R, R), ('y', 0, 0)), 1, 2), (ring, ring.rim, (None, ('b', R, R)), 0, 0),
-                      (ring.rim, ring.rim, (None, ('b', R, R)), 1, 0)]
+            for r, q in around:
+                pairs += [(p, q, (('a', i, R + r), ('b', i, R + r), ('z', i, r)), 0, 1), (p, q.rim, (None, ('b', i, R + r)), 0, 0)]
+        for r, p in around:
+            for s, q in around[r:]:
+                b = 'b', R + r, R + s
+                pairs += [(p, q, (('a', R + r, R + s), b, ('y', r, s)), r == s, 2), (p, q.rim, (None, b), 0, 0),
+                          (p.rim, q.rim, (None, b), r == s, 0)]
+                if r != s:
+                    pairs.append((p.rim, q, (None, b), 0, 0))
             if not even:
-                pairs += [(p, ring, (None, None, ('z', R, 0)), 0, 1) for p in (ring, ring.rim)]
+                pairs += [(x, q, (None, None, ('z', R + r, s)), 0, 1) for s, q in around for x in (p, p.rim)]
         for s, wall in enumerate(self.wall, len(self.rings)):
             pairs += [(p, wall, (None, None, ('l', i, s)), 0, 1) for i, p in own]
             pairs += [(wall, q, (None, None, ('k', s, t)), s == t, 2) for t, q in enumerate(self.wall, len(self.rings))
                       if t >= s]
-            if ring:
-                pairs.append((ring, wall, (None, None, ('m', s, 0)), 0, 2))
+            for r, q in around:
+                pairs.append((q, wall, (None, None, ('m', s, r)), 0, 2))
                 if not even:
-                    pairs += [(p, wall, (None, None, ('l', R, s)), 0, 1) for p in (ring, ring.rim)]
+                    pairs += [(p, wall, (None, None, ('l', R + r, s)), 0, 1) for p in (q, q.rim)]
         parts, reach = [], {}
         for p, q, names, _, _ in pairs:
             parts += [x for x in (p, q) if not any(x is y for y in parts)]
@@ -603,21 +636,21 @@ class Board:
     @functools.cached_property
     def radiating(self):
         """What radiates for every vector of the basis (last axis), for pattern."""
-        C, ring, layers = self.basis(), self.ring, self.layers
+        C, layers = self.basis(), self.layers
         own = [(i, p, p.currents(C)) for i, p in self.sheets.items()]
-        up = [(p, layers.N + 1, p.currents(C)) for p in ((ring, ring.rim) if ring else ())]
+        up = [(p, layers.N + 1 + r, p.currents(C)) for r, q in enumerate(self.around) for p in (q, q.rim)]
         out = dict(h=layers.h, er=layers.er)
         for i, p, (x, y, q) in own:
             out['sheet%d' % i] = p.c, p.S, x, y, q
         n, vertical = np.arange(layers.N), []
-        if ring:
-            vertical.append((ring, self.rings[0]))
+        for r, (p, x) in enumerate(zip(self.around, self.rings)):
+            vertical.append((p, x))
             if layers.N > 1:
-                out['ring'] = (ring.c, ring.S, *up[0][2], self.rings[0])
+                out['ring%s' % (r or '')] = (p.c, p.S, *up[2 * r][2], x)
         vertical += [(p, 1.0 * ((lo <= n) & (n < hi))) for p, (lo, hi) in zip(self.wall, self.spans)]
         for k, (p, weight) in enumerate(vertical):
             out['up%d' % k] = p.c, C[p.pulse:p.pulse + p.nt], weight
-        if ring and self.bare is not None and not self.bare.is_empty:
+        if self.ring and self.bare is not None and not self.bare.is_empty:
             with blas(1):
                 out['bare'] = self.polarisation([(p, i, x) for i, p, x in own] + up,
                                                 [(p, C[p.pulse:p.pulse + p.nt]) for p, _ in vertical] if layers.N > 1 else [])
@@ -626,8 +659,8 @@ class Board:
     def polarisation(self, horizontal, vertical, step=2e-3):
         """Horizontal polarisation currents of the board in the region bare, integrated over its thickness and over cells of
         about this step: centres of the cells and currents (cells, 2, columns, frequencies fs). From the field of the lumped
-        currents and charges: horizontal ones (part, number of the current in boardkernels, currents) and vertical ones (ring
-        and walls: part, currents)."""
+        currents and charges: horizontal ones (part, number of the current in boardkernels, currents) and vertical ones (ring,
+        skin and walls: part, currents)."""
         x0, y0, x1, y1 = self.bare.bounds
         nx, ny = (max(2, round(l / step)) for l in (x1 - x0, y1 - y0))
         dx, dy = (x1 - x0) / nx, (y1 - y0) / ny
@@ -639,11 +672,11 @@ class Board:
         node = np.stack([x0 + k // (ny + 1) * dx, y0 + k % (ny + 1) * dy], 1)
         A, phi, R = 0, 0, self.layers.N + 1
         for p, n, (x, y, q) in horizontal:
-            phi = phi + self.K.between(node, p.c, (('b', n, R), 2 * q), pool=_POOL)[0]
+            phi = phi + self.K.between(node, p.c, (('b', *sorted((n, R))), 2 * q), pool=_POOL)[0]
             if isinstance(p, Part):              # the rim has charge only
-                A = A + np.stack(self.K.between(c, p.c, (('a', n, R), x), (('a', n, R), y), pool=_POOL), 1)
+                A = A + np.stack(self.K.between(c, p.c, (('a', *sorted((n, R))), x), (('a', *sorted((n, R))), y), pool=_POOL), 1)
         for v, (p, x) in enumerate(vertical):
-            phi = phi + self.K.between(node, p.c, (('l' if v else 'z', R, v), x), pool=_POOL)[0]
+            phi = phi + self.K.between(node, p.c, (('z' if v < len(self.around) else 'l', R, v), x), pool=_POOL)[0]
         q = phi[inv.reshape(4, -1)]
         grad = np.stack([(q[2] + q[3] - q[0] - q[1]) / 2 / dx, (q[1] + q[3] - q[0] - q[2]) / 2 / dy], 1)
         mean = ((self.layers.er - 1) * self.layers.h).sum() / self.layers.z[-1]
@@ -735,7 +768,7 @@ def current(src):
 def pattern(src, f, theta, phi, soft):
     """E_theta and E_phi at one frequency, each (directions, columns), of sources: h and er (complex) of the layers,
     'sheet<i>' (metal on the interface i: centroids, second moments, integrals of the current x and y, half the charge),
-    'ring' (the same for the horizontal currents in the layers around the board, and their density in every layer), 'up<k>'
+    'ring', 'ring<r>' (the same for the horizontal currents in the layers around the board, and their density in every layer), 'up<k>'
     (vertical currents: places, currents, density in every layer) and 'bare' (horizontal polarisation currents: places,
     currents x and y).
 
@@ -754,7 +787,8 @@ def pattern(src, f, theta, phi, soft):
     ups = [n for n in src if n.startswith('up')]
     kr, inv = np.unique(np.round(s[:, 0], 13), return_inverse=True)
     inv = inv.reshape(-1)
-    _, _, volt, more = layers.fields(kr * k0 + 1j * soft, [w], src['ring'][5][None] if 'ring' in src else np.zeros((0, N)),
+    around = [n for n in src if n.startswith('ring')]
+    _, _, volt, more = layers.fields(kr * k0 + 1j * soft, [w], np.array([src[n][5] for n in around]).reshape(-1, N),
                                      np.concatenate([np.eye(N), *(src[n][2][None] for n in ups)]))
     V = 0                                        # voltage over every layer (directions, layers, columns)
     for name in src:
@@ -763,9 +797,9 @@ def pattern(src, f, theta, phi, soft):
             e = wave(K @ p.T)
             r = e * (1 - 0.5 * (K ** 2 @ S[:, [0, 2]].T + 2 * K[:, :1] * K[:, 1:] * S[:, 1]))
             x, y = r @ x + 1j * (e * (K @ S[:, :2].T)) @ q, r @ y + 1j * (e * (K @ S[:, 1:].T)) @ q
-            u, i = ux * x + uy * y, N + 1 if name == 'ring' else int(name[5:])
+            u, i = ux * x + uy * y, N + 1 + around.index(name) if name in around else int(name[5:])
             V = V - 1j * k[:, None] * volt[0, inv, :N, i][:, :, None] * u[:, None]
-            if name != 'ring':                   # the ring only cancels the layers, see bare
+            if name not in around:                   # the ring only cancels the layers, see bare
                 e = wave(k0 * c * z[i])
                 Ju, Jv = Ju + e * u, Jv + e * (ux * y - uy * x)
     Jz = 0

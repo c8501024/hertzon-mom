@@ -198,3 +198,25 @@ def test_messages_for_impossible_boards():
         BoardModel({**geo, 'ports': [{**geo['ports'][0], 'to': 2}]}, fmax=5e9)
     with pytest.raises(ValueError, match="needs 'metal'"):
         BoardModel({k: v for k, v in geo.items() if k != 'metal'})
+
+
+def test_planes_that_end_at_the_edge():
+    """The resonance between two planes up to the edge of the board, with a layer on either side: 3D FEM 4.18 GHz. The
+    current that differs from layer to layer at the edge brings it from 4.06 to 4.13 GHz, and power stays balanced."""
+    w, l = 14e-3, 8e-3
+    plane = box(0, 0, w, l)
+    vias = [dict(x=7e-3, y=y, r=0.15e-3, **{'from': 1, 'to': 2}) for y in (2.8e-3, 5.2e-3)]
+    geo = dict(layers=[dict(h=h, er=3.66, tand=0.004) for h in (0.25e-3, 0.8e-3, 0.25e-3)], board=plane,
+               metal={1: [plane], 2: [plane]}, vias=vias,
+               ports=[dict(name='1', ref=(9e-3, 4e-3), width=0.4e-3, dir=[1, 0], **{'from': 1, 'to': 2})])
+    f = np.linspace(3.9e9, 4.4e9, 21)
+    model = BoardModel(geo, sigma=5.8e7)
+    r = model.sweep(f)
+    assert model.layout.skin is not None
+    z = 50 * (1 + r.s[:, 0, 0]) / (1 - r.s[:, 0, 0])
+    assert 4.11e9 < f[z.real.argmax()] < 4.2e9
+    k = z.real.argmax()
+    assert r.balance['substrate'][k, 0] > 0 and r.balance['radiated'][k, 0] > 0.02
+    # planes that end further inside are meshed as before
+    small = box(1.5e-3, 1.5e-3, w - 1.5e-3, l - 1.5e-3)
+    assert BoardModel({**geo, 'metal': {1: [small], 2: [small]}}, fmax=4e9).layout.skin is None
