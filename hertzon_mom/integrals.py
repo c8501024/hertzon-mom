@@ -392,12 +392,10 @@ def _axpy(A, c, out, first):
 
 
 def near_pairs(cent, diam, near_fac):
+    """Triangles closer than near_fac times the larger of the two diameters: those of triangle p are q[ptr[p]:ptr[p + 1]],
+    itself among them, in increasing order."""
     from scipy.spatial import cKDTree
-    tr = cKDTree(cent); s = diam.max()
-    lists = tr.query_ball_point(cent, near_fac * s * 1.0001)
-    ptr = [0]; q = []
-    for p, L in enumerate(lists):
-        L = np.array(sorted(L), int)
-        ok = np.hypot(*(cent[L] - cent[p]).T) <= near_fac * np.maximum(diam[L], diam[p])
-        q.extend(L[ok]); ptr.append(len(q))
-    return np.array(ptr, np.int64), np.array(q, np.int64)
+    n = len(cent); i, j = cKDTree(cent).query_pairs(near_fac * diam.max() * 1.0001, output_type='ndarray').T
+    ok = np.hypot(*(cent[i] - cent[j]).T) <= near_fac * np.maximum(diam[i], diam[j]); i, j = i[ok], j[ok]
+    p, q = np.r_[i, j, np.arange(n)], np.r_[j, i, np.arange(n)]
+    return np.r_[0, np.cumsum(np.bincount(p, minlength=n))].astype(np.int64), q[np.lexsort((q, p))].astype(np.int64)

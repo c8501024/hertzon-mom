@@ -65,13 +65,16 @@ infinite model.
 - **Ports:** each port is a feed line driven by a delta gap. The line current is fitted to forward and backward
   waves with a common propagation constant, and the reference plane is moved back to the board edge. S-parameters
   are renormalised to 50 Ω.
-- **Fast frequency sweep:** ω·Z(ω) is interpolated from 3–9 Chebyshev fills, because it is nearly a polynomial in
-  ω. A reduced-basis method then solves all 201 frequencies in the span of a few full solutions, and a greedy
-  residual check picks where the next full solve is needed. A filter sweep typically needs 6–12 factorisations.
+- **Fast frequency sweep** (`hertzon_mom.bands`): ω·Z(ω) is nearly a polynomial in ω, and one pass of the fill writes
+  its four to ten terms. Only the matrix in the middle of the band is factorised. This factor is applied to the
+  residuals at the frequencies and ports that are worst, eight at a time, and the results form one basis of 40 to 200
+  vectors in which every frequency of the sweep is solved. The sweep ends when the currents on the feed lines no longer
+  change, and the polynomial gets more terms as long as they change S. 201 frequencies of a filter with 2,500 unknowns
+  take 2 s on 4 cores, a single one 0.5 s. Electrically very long boards are split into several bands.
 - **Symmetric fill and solve:** every pair of triangles is integrated once, for all fill frequencies in one pass, and
   the matrix is factorised as L·Lᵀ (half the work of an LU, which remains the fallback).
-- **Single-precision factorisation with double-precision refinement,** on the GPU (CuPy, LU) when available,
-  otherwise on the CPU.
+- **Single-precision factorisation** on the GPU (CuPy, LU) when available, otherwise on the CPU; the residuals are
+  computed in double precision.
 - **Large boards** (`hertzon_mom.cbfm`): above 16,000 unknowns, or when the dense matrices do not fit into the free
   memory, the coupling of distant parts is compressed (adaptive cross approximation) and the system is solved
   iteratively with characteristic basis functions (CBFM) as preconditioner, with vias, several layers and a fast
@@ -102,7 +105,7 @@ from hertzon_mom import sweep, write_touchstone
 f, S, info = sweep("examples/geometry/hairpin.json", eps_r=3.66, tand=0.0037, sigma=5.8e7,
                    fmin=2.0e9, fmax=2.9e9, mesh_level="accurate")
 write_touchstone("hairpin.s2p", f, S)
-print(info["unknowns"], "unknowns,", info["full_solves"], "full solves")
+print(info["unknowns"], "unknowns")
 ```
 
 For your own frequencies and references, use the model and the reduced-basis sweep directly:
@@ -125,7 +128,7 @@ hertzon-mom examples/geometry/edge.json --er 3.66 --tand 0.0037 --sigma 5.8e7 \
 
 `examples/patch_antenna.py` builds an inset-fed patch for 2.45 GHz on 1.6 mm FR4. It takes the size from the
 transmission-line model and then sweeps the inset depth. Each of the six designs is a full-wave sweep of about
-1,800 unknowns and takes 2–3 s, so the whole study runs in about 25 s on four CPU cores. The best inset (9 mm)
+1,800 unknowns and takes just over a second, so the whole study runs in 11 s on four CPU cores. The best inset (9 mm)
 reaches −20 dB at 2.450 GHz, with a −10 dB band from 2.425 to 2.470 GHz. At resonance the directivity is
 6.4 dBi and the gain 2.3 dBi. The radiation efficiency is 40 %, mostly because of the FR4 loss: without loss
 it is 97 %, and the remaining 3 % goes into surface waves. The last panel shows the surface current at
@@ -293,14 +296,14 @@ loss:
 
 | Layout | Model | Mesh | Unknowns | Time | Result |
 |---|---|---|---|---|---|
-| Patch, 0.25 mm FR4 | `Model` | fast | 2,771 | 7 s | 2.548 GHz |
+| Patch, 0.25 mm FR4 | `Model` | fast | 2,771 | 3 s | 2.548 GHz |
 |  | `BoardModel` | fast | 3,389 | 3 s | 2.548 GHz |
-| Edge-coupled filter, 0.508 mm | `Model` | fast | 2,517 | 6 s | 4.773–5.106 GHz (−0.2 % / −0.7 %), 1.86 dB |
-|  | `Model` | accurate | 5,767 | 21 s | 4.771–5.118 GHz (−0.3 % / −0.5 %), 1.79 dB |
+| Edge-coupled filter, 0.508 mm | `Model` | fast | 2,517 | 3 s | 4.773–5.106 GHz (−0.2 % / −0.7 %), 1.85 dB |
+|  | `Model` | accurate | 5,767 | 9 s | 4.771–5.118 GHz (−0.3 % / −0.5 %), 1.78 dB |
 |  | `BoardModel` | fast | 3,240 | 6 s | 4.788–5.140 GHz (+0.1 % / −0.1 %), 1.84 dB |
 |  | `BoardModel` | accurate | 5,236 | 16 s | 4.782–5.132 GHz (0.0 % / −0.2 %), 1.81 dB |
-| Hairpin filter, 0.508 mm | `Model` | fast | 2,869 | 6 s | 2.362–2.616 GHz (−0.5 % / −2.3 %), 1.43 dB |
-|  | `Model` | accurate | 7,876 | 38 s | 2.361–2.635 GHz (−0.6 % / −1.5 %), 1.38 dB |
+| Hairpin filter, 0.508 mm | `Model` | fast | 2,869 | 3 s | 2.362–2.616 GHz (−0.5 % / −2.3 %), 1.43 dB |
+|  | `Model` | accurate | 7,876 | 11 s | 2.361–2.635 GHz (−0.6 % / −1.5 %), 1.38 dB |
 |  | `BoardModel` | fast | 2,683 | 1 s | 2.351–2.632 GHz (−1.0 % / −1.7 %), 1.30 dB |
 |  | `BoardModel` | accurate | 3,397 | 1 s | 2.356–2.637 GHz (−0.8 % / −1.4 %), 1.28 dB |
 
@@ -308,8 +311,8 @@ The 3D FEM gives 2.548 GHz for the patch (111 s), 4.783–5.144 GHz and 1.82 dB 
 the hairpin filter it gives 2.394–2.700 GHz and 1.14 dB (392 s), and 2.375–2.676 GHz on the finest mesh that fits into
 15 GB, the reference of the table.
 
-The board with its edge is the closer model here and no slower: clearly for the edge-coupled filter, where the largest
-difference of |S21| from the FEM is 0.04 instead of 0.23, and slightly for the hairpin filter. The MoM itself has
+The board with its edge is the closer model here: clearly for the edge-coupled filter, where the largest difference of
+|S21| from the FEM is 0.04 instead of 0.23, and slightly for the hairpin filter. The MoM itself has
 converged here: a global refinement of the infinite model up to 20,000 unknowns moves the band edges by less than 0.2 %
 from the `accurate` result. The remaining difference on the hairpin filter is still open. Its FEM reference has not
 fully converged either and keeps moving towards the MoM as its mesh is refined.
@@ -319,8 +322,8 @@ fully converged either and keeps moving towards the MoM as its mesh is refined.
 
 | Case | MoM unknowns | MoM time | MoM notch | FEM notch | FEM time |
 |---|---|---|---|---|---|
-| A: half-wave resonator on the inner layer crossing under the top line | 1,026 | 6 s | 5.510 GHz | 5.550 GHz (−0.7 %) | 527 s |
-| B: via from the top line to an open stub on the inner layer | 1,343 | 6 s | 4.040 GHz | 4.075 GHz (−0.9 %) | 338 s |
+| A: half-wave resonator on the inner layer crossing under the top line | 1,026 | 4 s | 5.510 GHz | 5.550 GHz (−0.7 %) | 527 s |
+| B: via from the top line to an open stub on the inner layer | 1,343 | 4 s | 4.040 GHz | 4.075 GHz (−0.9 %) | 338 s |
 
 A four times finer MoM mesh gives the same notches, so the MoM has converged. The FEM model has a finite board
 (30 mm wide) and lumped ports, which explains part of the remaining offset.
@@ -328,19 +331,20 @@ A four times finer MoM mesh gives the same notches, so the MoM has converged. Th
 **Stripline.** The same stack with a top ground plane: a 0.55 mm strip on the inner layer with an 8 mm open stub
 and a 10 mm stub shorted to the bottom ground through a via. The FEM uses wave ports in short shielded feeds
 (a lumped port in a stripline drives the parallel-plate mode and loses most of the power to the absorbing
-sides). The open-stub notch is at 4.825 GHz in the MoM (6,161 unknowns, 40 s) and at 4.877 GHz in the FEM
+sides). The open-stub notch is at 4.825 GHz in the MoM (6,161 unknowns, 23 s) and at 4.877 GHz in the FEM
 (146,000 tetrahedra, 627 s), −1.1 %. Both lose 13–19 % of the power in 4.5–5.1 GHz, almost all of it to
 parallel-plate radiation from the via (MoM 0.81–0.86 against FEM 0.83–0.89 for |S11|² + |S21|²); without the
 via radiation term the MoM kept 0.96.
 
 ![Two metal layers against FEM](docs/img/multilayer_vs_fem.png)
 
-Against a direct solve at every frequency, the reduced-basis sweep agrees to better than 1e-3 in S
-(`tests/test_sweep.py`).
+Against a direct solution at single frequencies the sweep agrees to better than 1e-4 in S on 18 filters, couplers, feed
+networks and antennas with 600 to 8,900 unknowns (`tests/test_sweep.py` and `tests/test_bands.py` check it on small ones).
 
 ### GPU (infinite model)
 
-On a Threadripper PRO 5965WX (24 cores) with an RTX 2080 Ti:
+On a Threadripper PRO 5965WX (24 cores) with an RTX 2080 Ti, with version 0.2, whose sweeps needed 6 to 12
+factorisations. Since version 0.3.1 it is one per band, so the GPU matters less:
 
 | Unknowns | CPU | GPU |
 |---|---|---|
@@ -383,7 +387,7 @@ Infinite model (`Model`):
   `BoardModel`.
 - Enclosures and dielectric bodies outside the layer stack cannot be modelled. Use 3D FEM for those.
 - Ports are lumped edge ports with a fixed 50 Ω renormalisation via the closed-form line impedance.
-- Memory grows with N². Five interpolation matrices are kept in RAM, so 13,000 unknowns need about 20 GB.
+- Memory grows with N². With five terms of the polynomial in RAM, 13,000 unknowns need about 10 GB.
 
 ## Layout
 
@@ -394,7 +398,8 @@ hertzon_mom/
   integrals.py  analytic triangle potentials, numba matrix fill, near-pair precomputation
   mesh.py       gmsh triangulation, feed lines, delta gaps, slot refinement, RWG bookkeeping
   symsolve.py   complex symmetric L·Lᵀ factorisation in single precision
-  solver.py     Model, port wave fit, reduced-basis sweep, GPU/CPU solve
+  solver.py     Model, port wave fit, GPU/CPU solve of single frequencies
+  bands.py      frequency sweep: polynomial of the matrix, one factorisation and one basis for a whole band
   farfield.py   radiation pattern, gain, directivity and efficiency
   currents.py   surface current density, via currents, plot and VTK export
   nearfield.py  E and H fields in and above the board (spectral domain, FFT)

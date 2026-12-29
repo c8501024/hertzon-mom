@@ -271,20 +271,19 @@ class Model:
             hp = self.stack.z[li] - self.stack.z[self.stack.plane_below(li)]
             w = p['width']; mg = max(3 * w, 6 * hp); sg = self.feed_len - 0.4 * w
             s = np.linspace(mg, sg - mg, 41); u = (np.arange(60) + 0.5) / 60 - 0.5
-            rows, cols, vals = [], [], []
+            along = (Pn - np.asarray(p['ref'], float)) @ p['d']; rows, cols, vals = [], [], []
             for a, si in enumerate(s):
-                pts = np.array(p['ref'])[None, :] + p['d'][None, :] * si + p['t'][None, :] * (u[:, None] * w)
-                for r in pts:
-                    d = Pn - r
-                    c0 = d[:, 1, 0] * d[:, 2, 1] - d[:, 1, 1] * d[:, 2, 0]
-                    c1 = d[:, 2, 0] * d[:, 0, 1] - d[:, 2, 1] * d[:, 0, 0]
-                    c2 = d[:, 0, 0] * d[:, 1, 1] - d[:, 0, 1] * d[:, 1, 0]
-                    tl = np.where((c0 >= -1e-18) & (c1 >= -1e-18) & (c2 >= -1e-18))[0][0]; t = on[tl]
-                    for i in range(3):
-                        e = m.tedge[t, i]
-                        if e < 0: continue
-                        fvec = m.tsign[t, i] * m.elen[e] / (2 * m.area[t]) * (r - Pn[tl, i])
-                        rows.append(a); cols.append(e); vals.append(fvec @ (-p['d']) * w / 60)
+                r = np.array(p['ref']) + p['d'] * si + p['t'] * (u[:, None] * w)                      # (60, 2)
+                near = np.flatnonzero((along.min(1) <= si + 1e-9) & (along.max(1) >= si - 1e-9))        # triangles at this cut
+                d = Pn[near] - r[:, None, None]                                                    # (60, triangles, 3, 2)
+                c = d[:, :, [1, 2, 0], 0] * d[:, :, [2, 0, 1], 1] - d[:, :, [1, 2, 0], 1] * d[:, :, [2, 0, 1], 0]
+                inside = (c >= -1e-18).all(2)
+                if not inside.any(1).all():
+                    raise ValueError('a cut through the feed line of a port is not on the metal')
+                tl = near[inside.argmax(1)]; t = on[tl]; e = m.tedge[t]; g = m.tsign[t] * m.elen[e] / (2 * m.area[t])[:, None]
+                v = -((r[:, None] - Pn[tl]) @ p['d']) * g * w / 60; ok = e >= 0
+                rows += [np.full(ok.sum(), a)]; cols += [e[ok]]; vals += [v[ok]]
+            rows, cols, vals = map(np.concatenate, (rows, cols, vals))
             self.samp.append((-s, csr_matrix((vals, (rows, cols)), shape=(len(s), m.Ne))))
 
     def assemble(self, f, far_fac=8.0):
@@ -423,8 +422,11 @@ class Model:
         Jn = np.einsum('mik,i->mk', J, -p['d'])
         return Jn.mean(0) * w
 
-    def waves(self, X, fmin_window=None, gam_given=None, data=None, gam_start=None):
+    def waves(self, X, fmin_window=None, gam_given=None, data=None, gam_start=None, f=None):
+        """S and propagation constants on the feed lines from the delta-gap solution X. f: its frequency, for port_drive,
+        when X does not come from the last solve (currents that rb_sweep returned)."""
         from scipy.optimize import minimize
+        if f is not None: self._last_f = f
         npt = len(self.ports); A = np.zeros((npt, npt), complex); B = np.zeros((npt, npt), complex)
         if data is None: data = [(x, Mk @ X) for x, Mk in self.samp]
         def resid(gam, x, I):

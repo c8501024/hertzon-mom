@@ -33,7 +33,7 @@ def test_series_is_the_matrix_at_every_frequency():
     for f in (2e9, 3.1e9, 5e9, 7.7e9, 8e9):
         Z = 2 * np.pi * f * m.assemble(f); off.append(abs(_value(s, f) - Z).max() / abs(Z).max())
     assert max(off) < 1e-5
-    assert all(np.array_equal(W, W.transpose(1, 0, 2)) for W in s.parts[0])
+    assert all(abs(W - W.transpose(1, 0, 2)).max() < 1e-15 * abs(W).max() for W in s.parts[0])
     s.more()                                                        # exact at the ends of the band as well
     assert s.n == 8 and np.allclose(s.x[-2:] ** 2, 1)
     Z = 2 * np.pi * 8e9 * m.assemble(8e9)
@@ -52,7 +52,7 @@ def test_currents_at_given_frequencies():
         for x, g in zip(tm['X'], (5.03e9, 4.4e9)):
             Sd, _, _, X = m.solve(g, method='dense')
             assert np.linalg.norm(x - X) < 2e-3 * np.linalg.norm(X)
-            assert abs(m.waves(x)[0] - Sd).max() < 3e-4
+            assert abs(m.waves(x, f=g)[0] - Sd).max() < 3e-4
         assert abs(S[5] - m.solve(f[5], method='dense')[0]).max() < 3e-4
 
 

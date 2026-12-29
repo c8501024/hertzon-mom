@@ -24,7 +24,10 @@ def plane_waves(pts, q, k):
 
     The sum is a smooth function of k, all the smoother the smaller the board: it is computed on a grid of few
     Chebyshev nodes in kx and ky, where it is a product of two matrices, and interpolated (error below 1e-10)."""
-    q = np.asarray(q, complex); mid = (pts.min(0) + pts.max(0)) / 2; r = pts - mid
+    q = np.asarray(q, complex)
+    if not len(k) or not len(pts):
+        return np.zeros((len(k), q.shape[1]), complex)
+    mid = (pts.min(0) + pts.max(0)) / 2; r = pts - mid
     top = abs(k).max(0); z = top * abs(r).max(0); n = (z + 5 * np.cbrt(z)).astype(int) + 9
     if 30 * len(k) < n.sum() + n.prod() / 30:                       # few directions: one by one
         nodes, L = [k[:, 0], k[:, 1]], None

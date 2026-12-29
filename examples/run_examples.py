@@ -47,7 +47,7 @@ def main(levels, boards=('infinite',)):
             else:
                 d = 20 * np.log10(abs(S[:, 0, 0])); dF = 20 * np.log10(np.hypot(a[:, 1], a[:, 2]))
                 res = f'resonance {f[d.argmin()]/1e9:.3f} GHz (FEM {a[dF.argmin(), 0]/1e9:.3f})'
-            row = f'{case:8s} {lv:14s} N={info["unknowns"]:6d} solves={info["full_solves"]:3d} {dt:6.1f} s  {res}'
+            row = f'{case:8s} {lv:14s} N={info["unknowns"]:6d} {dt:6.1f} s  {res}'
             print(row, flush=True); rows.append(row)
             _plot(case, lv, f, S, a, info, dt)
     open(os.path.join(out, 'summary.txt'), 'w').write('\n'.join(rows) + '\n')
@@ -66,7 +66,7 @@ def _plot(case, lv, f, S, a, info, dt):
         ax.plot(ff, 20 * np.log10(np.hypot(a[:, 3], a[:, 4])), 'k', label='FEM |S21|')
         ax.plot(f / 1e9, 20 * np.log10(abs(S[:, 1, 0])), 'C0--', label='MoM |S21|')
     ax.set_xlabel('f (GHz)'); ax.set_ylabel('dB'); ax.grid(alpha=.3); ax.legend(fontsize=8)
-    ax.set_title(f'{case} ({lv} mesh): {info["unknowns"]} unknowns, {info["full_solves"]} full solves, {dt:.0f} s')
+    ax.set_title(f'{case} ({lv} mesh): {info["unknowns"]} unknowns, {dt:.0f} s')
     fig.tight_layout(); fig.savefig(os.path.join(here, 'results', f'{case}_{lv}.png'), dpi=110); plt.close(fig)
 
 

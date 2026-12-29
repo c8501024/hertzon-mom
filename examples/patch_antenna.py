@@ -59,7 +59,7 @@ def main():
         t = time.time(); f, S, s11, info = run(inset)
         i = s11.argmin(); curves[inset] = (f, s11)
         print(f'inset {inset*1e3:5.1f} mm: min |S11| {s11[i]:6.1f} dB at {f[i]/1e9:.3f} GHz '
-              f'({info["unknowns"]} unknowns, {info["full_solves"]} full solves, {time.time()-t:.1f} s)', flush=True)
+              f'({info["unknowns"]} unknowns, {time.time()-t:.1f} s)', flush=True)
     best = min(curves, key=lambda k: curves[k][1].min())
     f, S, s11, info = run(best)
     write_touchstone(os.path.join(out, 'patch_antenna.s1p'), f, S)

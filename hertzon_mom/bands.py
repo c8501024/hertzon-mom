@@ -19,6 +19,7 @@ import numpy as np
 import scipy.linalg as sla
 from numpy.polynomial.chebyshev import chebvander
 
+from .board import blas
 from .greens import C0
 from .simd import load8, pointer, splat8, store
 from .symsolve import SymFactor
@@ -147,7 +148,7 @@ class Band:
             from .solver import _LU32
             self.lu = _LU32(M, True)
         else:
-            lu = SymFactor(M, overwrite=True)
+            with blas(nb.get_num_threads() if len(M) > 1500 else 1): lu = SymFactor(M, overwrite=True)
             if lu.ok: self.lu = lu
         if self.lu is None: self.sharper()
         times['lu'] += time.time() - t
@@ -160,7 +161,8 @@ class Band:
     def sharper(self):
         """The factor in double precision, for the low frequencies where the potential of the charges is much larger
         than that of the currents."""
-        self.lu = None; self.lu = _Double(self.series.middle(True)[0])
+        self.lu = None
+        with blas(nb.get_num_threads()): self.lu = _Double(self.series.middle(True)[0])
 
     def extend(self, X):
         """Adds the columns X to the basis."""
@@ -284,7 +286,13 @@ def _fit(x, J, ratio, k0):
     return g / k0, False
 
 
-def band_sweep(model, fmin, fmax, grid, tol=1e-4, kmax=40, log=None, z0=50.0, nnodes=None, gpu=False, at=()):
+def band_sweep(*args, **kw):
+    """_sweep with the products in one thread each: the threads of the matrix fill and of _times need the cores."""
+    with blas(1):
+        return _sweep(*args, **kw)
+
+
+def _sweep(model, fmin, fmax, grid, tol=1e-4, kmax=40, log=None, z0=50.0, nnodes=None, gpu=False, at=()):
     """S at the frequencies grid (fmin to fmax), see solver.rb_sweep. Bands are as wide as a wave on the metal changes
     its phase across the board by PHASE; every band gets as many terms as its width needs for the coupling within a
     good wavelength (farther on electrically thick substrates). How much S changes without the last term tells what the
@@ -309,7 +317,8 @@ def band_sweep(model, fmin, fmax, grid, tol=1e-4, kmax=40, log=None, z0=50.0, nn
         lo, hi = f[on[0]], f[on[-1]]; halves = [(lo, (lo + hi) / 2), ((lo + hi) / 2, hi)]; wide = hi - lo > 1e-3 * hi
         if len(on) < 3 or hi - lo < 1e-6 * hi:                      # few frequencies: one by one
             for i in on:
-                S[i], gams[i], tm, x = model.solve(f[i], method='dense'); middles.append(f[i]); done[i] = True
+                with blas(nb.get_num_threads()): S[i], gams[i], tm, x = model.solve(f[i], method='dense')
+                middles.append(f[i]); done[i] = True
                 times['fill'] += tm['fill']; times['lu'] += tm['solve']
                 if f[i] in at: X[f[i]] = x
             start = None
