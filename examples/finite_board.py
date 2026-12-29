@@ -1,6 +1,7 @@
 """Two antennas on small boards, BoardModel against 3D FEM: an inset-fed patch on 40 x 40 mm and an inverted-F antenna
-1 mm from the edge of the board. For the patch also the usual model with infinite ground and substrate. As in the
-references, the patch is a perfect conductor and the inverted-F antenna copper.
+1 mm from the edge of the board, both in copper. For the patch also the usual model with infinite ground and substrate. The
+references are 3D FEM solutions on very fine meshes (107,734 and 126,337 tetrahedra); the inverted-F antenna is that of
+Hertzon's example PlanarInvertedF_2G4.
 
     python examples/finite_board.py [picture.png]
 """
@@ -15,7 +16,7 @@ from shapely.ops import unary_union
 from hertzon_mom import BoardModel, Model, rb_sweep
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-ER, TAND, H = 4.4, 0.02, 1.6e-3
+ER, TAND, H, SIGMA = 4.4, 0.02, 1.6e-3, 5.8e7
 
 
 def patch(size=40e-3, W=37.3e-3, L=28.5e-3, line=3e-3, inset=8e-3, gap=1e-3):
@@ -27,7 +28,7 @@ def patch(size=40e-3, W=37.3e-3, L=28.5e-3, line=3e-3, inset=8e-3, gap=1e-3):
                 ports=[dict(name='1', ref=[0, 0], axis='Y', width=line)])
 
 
-def inverted_f(length=20.8947e-3, spacing=2.8e-3, height=4e-3, width=0.8e-3, gap=0.5e-3, B=30e-3, G=40e-3, edge=1e-3):
+def inverted_f(length=20.5e-3, spacing=2.8e-3, height=4e-3, width=0.8e-3, gap=0.5e-3, B=30e-3, G=40e-3, edge=1e-3):
     x0 = B - length - edge                       # shorting strip, feed at x1, arm on top; ground on the same face
     x1 = x0 + spacing
     metal = [box(0, 0, B, G), box(x0, G, x0 + width, G + height), box(x0, G + height - width, x0 + length, G + height),
@@ -38,13 +39,13 @@ def inverted_f(length=20.8947e-3, spacing=2.8e-3, height=4e-3, width=0.8e-3, gap
 
 def main(png=None):
     curves = []
-    for name, geo, band, sigma in (('patch', patch(), (2.2e9, 2.7e9), None), ('inverted_f', inverted_f(), (2.0e9, 3.0e9), 5.8e7)):
+    for name, geo, band in (('patch', patch(), (2.2e9, 2.7e9)), ('inverted_f', inverted_f(), (2.0e9, 3.0e9))):
         f = np.linspace(*band, 201)
         ref = np.loadtxt(os.path.join(HERE, 'reference', 'board_%s_fem.csv' % name), delimiter=',')
         fem = np.interp(f, ref[:, 0], ref[:, 1]) + 1j * np.interp(f, ref[:, 0], ref[:, 2])
         BoardModel(geo, ER, TAND).sweep(f[:1])   # numba compiles once per machine
         t = time.perf_counter()
-        r = BoardModel(geo, ER, TAND, sigma).sweep(f)
+        r = BoardModel(geo, ER, TAND, SIGMA).sweep(f)
         t = time.perf_counter() - t
         s, k = r.s[:, 0, 0], abs(r.s[:, 0, 0]).argmin()
         a = r.antenna_parameters(k)
@@ -55,7 +56,7 @@ def main(png=None):
         line = [(fem, '3D FEM'), (s, 'MoM, board ends at its edge')]
         if name == 'patch':
             geo = {k: geo[k] for k in ('h', 'polys', 'ports')}
-            line.append((rb_sweep(Model(geo, ER, TAND, fmin=band[0], fmax=band[1]), *band, freqs=f)[1][:, 0, 0],
+            line.append((rb_sweep(Model(geo, ER, TAND, sigma=SIGMA, fmin=band[0], fmax=band[1]), *band, freqs=f)[1][:, 0, 0],
                          'MoM, infinite board'))
         curves.append((f, line))
     if png:
