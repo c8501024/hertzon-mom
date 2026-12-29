@@ -361,9 +361,12 @@ Boards of finite size (`BoardModel`):
 
 - All layers have the outline of the board, which must be thin compared with the wavelength: the field in the ring around
   the board is taken as constant over the thickness of all layers.
-- Where two planes both end exactly at the edge of the board, the resonances of the space between them come out 1 to 3 % too
-  low: planes of 14 × 8 mm joined by two vias have it at 4.14 GHz (FEM 4.19 GHz), between two more layers at 4.06 GHz (FEM
-  4.18 GHz). With the planes 3 mm inside the edge they agree (4.073 and 4.075 GHz).
+- Where two planes both end at the edge of the board, the resonances of the space between them come out up to 1 % too low.
+  Planes of 14 × 8 mm on 0.8 mm, joined by two vias, have it at 4.163 GHz (FEM 4.193 GHz), between two more layers at
+  4.135 GHz (4.180 GHz); with the planes 0.2 mm inside the edge at 4.098 (4.108) and 4.044 GHz (4.065 GHz), 3 mm inside at
+  4.070 (4.074) and 3.974 GHz (3.983 GHz). Until version 0.3.1 the error was up to 3 %: the current in the layers around the
+  board now differs from layer to layer in a narrow strip along such edges. This costs about 10 % more unknowns (an
+  inverted-F antenna on four copper layers takes 13 instead of 10 s); boards without such edges are solved as before.
 - Ports are lumped, without a feed line that is taken out of the result. Vias are ideal conductors.
 - S11 of the antennas above is within 0.09 of the fine FEM over the whole band, resonances within 0.5 %. `mesh_level="accurate"`
   changes S11 by about 0.02. Without loss, the radiated power is within 1 % of the accepted power.
