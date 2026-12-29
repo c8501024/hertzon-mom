@@ -444,12 +444,18 @@ CBFM_MIN = 16000   # unknowns from which the compressed solver is used even when
 
 
 def renorm(S, zc, z0=50.0):
-    """S referred to the impedances zc (one per port) -> S referred to z0 (scalar or one per port, real)."""
+    """S of the solver (waves of the current on lines of the impedances zc, one per port) -> S of power waves referred to
+    z0 (scalar or one per port, real): |S21|^2 is the power out of port 2 over the power into port 1, also when the ports
+    have different impedances. z0=None refers every port to its own line."""
     n = S.shape[0]; I = np.eye(n)
-    zc = np.broadcast_to(np.asarray(zc, complex), (n,))
-    z0 = np.diag(np.broadcast_to(np.asarray(z0, complex), (n,)))
-    Z = zc[:, None] * ((I + S) @ np.linalg.inv(I - S))
-    return (Z - z0) @ np.linalg.inv(Z + z0)
+    r = np.sqrt(np.broadcast_to(np.asarray(zc, complex), (n,)))
+    S = r[:, None] * S / r
+    S = (S + S.T) / 2                # a board is reciprocal; lines of different widths fit their zc within 2 to 3 %
+    if z0 is None:
+        return S
+    r = r / np.sqrt(np.broadcast_to(np.asarray(z0, float), (n,)))
+    Z = r[:, None] * ((I + S) @ np.linalg.inv(I - S)) * r
+    return (Z - I) @ np.linalg.inv(Z + I)
 
 
 def aaa(z, F, tol=1e-10, mmax=None):
@@ -637,8 +643,9 @@ def rb_sweep(model, fmin, fmax, nnodes=None, tol=1e-4, ngrid=201, kmax=40, log=N
     residual of the reduced solution on the whole grid. Returns grid, S, snapshot freqs, timings, residuals.
 
     freqs: the frequencies to return (inside fmin..fmax), instead of ngrid evenly spaced ones. z0: the reference
-    impedance S is renormalised to (scalar or one per port); None keeps every port referred to its own line
-    impedance. The line impedances are in timings['zc'] (one row per frequency).
+    impedance S is renormalised to (scalar or one per port); None keeps the S of the solver, every port referred to its own
+    line impedance, as Model.solve gives it (waves of the current: renorm makes power waves of it). The line impedances are
+    in timings['zc'] (one row per frequency).
 
     method: 'dense', 'cbfm' or None (automatic, Model.choose_method). 'cbfm' solves large boards with a compressed
     matrix (cbfm.cbfm_sweep); nnodes, reuse_lu and gpu do not apply then, and timings['method'] is 'cbfm'.
