@@ -10,11 +10,11 @@ import time
 
 import numpy as np
 
-from .board import C0, ETA0, Board, blas, far_fields
+from .board import C0, ETA0, Board, blas, far_fields, nodes
 from .boardmesh import LEVELS, Layout, layered
 from .solver import _free_memory
 
-REACH = 1.0                                      # half of the phase (rad) across the board that one band may change by
+REACH = 1.7                                      # half of the phase (rad) across the board that one band may change by
 
 
 class BoardModel:
@@ -108,8 +108,8 @@ class BoardModel:
                     need += sum(8.0 * p.nt * (sum(q.n for q in own) - p.n) for p in own)
                 if need > 0.9 * _free_memory():
                     raise MemoryError('%d unknowns need %.1f GB of memory' % (M, need * 1e-9))
-                board = Board(self.geo['h'], self.geo['er'], o.sheets, ring, (lo, (lo + hi) / 2, hi), o.walls, o.vias,
-                              self.gaps, self.copper, o.bare, o.far, o.skin)
+                board = Board(self.geo['h'], self.geo['er'], o.sheets, ring, nodes(lo, hi), o.walls, o.vias, self.gaps,
+                              self.copper, o.bare, o.far, o.skin)
                 out.s[k] = board.sweep(f[k], z0[inside], tol or (1e-6 if power else 2e-4))[:, self.order][:, :, self.order]
                 if power:
                     for name, x in board.balance().items():

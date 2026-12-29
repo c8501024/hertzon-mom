@@ -23,11 +23,12 @@ from scipy.special import j0, jv
 C0 = 299792458.0
 MU0 = 4e-7 * np.pi
 EPS0 = 1 / MU0 / C0 ** 2
-NF = 3                                           # frequencies per pass of the matrix fill
+NF = 4                                           # frequencies per pass of the matrix fill
 END = 1 + np.linalg.solve(np.arange(8.0)[None] ** np.arange(8)[:, None], [-0.5, 1 / 12, 0, -1 / 120, 0, 1 / 252, 0,
                                                                          -1 / 240])
 """Weights at the start of an equidistant sum that make it the integral."""
-POINTS = 30000                                   # of a table, at most (thin layers on a large board)
+POINTS = 30000                                   # steps of a table, at most (thin layers on a large board)
+LEVEL, COARSER = 200, 8                          # after this many steps, the steps of a table are longer by this factor
 IMAGES = 4                                       # images of a charge that are integrated exactly for close pairs, at most
 
 
@@ -116,10 +117,10 @@ class Layers:
         return [{d * 1e-10: c for d, c in x.items()} for x in out]
 
 
-def names(N, rings, walls):
-    """Names of all kernels of N layers for these numbers of currents in the layers and walls. The vertical currents are
-    those in the layers, then the walls."""
-    H = range(N + 1 + rings)
+def names(N, sheets, rings, walls):
+    """Names of all kernels for metal on these interfaces of N layers and these numbers of currents in the layers and
+    walls. The vertical currents are those in the layers, then the walls."""
+    H = [*sorted(sheets), *range(N + 1, N + 1 + rings)]
     V, W = range(rings), range(rings, rings + walls)
     pairs = lambda x: [(i, j) for i in x for j in x if i <= j]
     return ([(k, *p) for k in 'ab' for p in pairs(H)] + [('z', p, v) for p in H for v in V] + [('y', *p) for p in pairs(V)]
@@ -186,14 +187,13 @@ def images(layers, keys, w, rings, reach, far=0.0):
     return out
 
 
-def tables(layers, keys, fs, rings, walls, c, rmax, fine, nc=80, step=0.01, reach=150.0, big=400.0, dr=0.05,
-           rmin=1 / 300):
-    """The kernels at the frequencies fs over equidistant rho in [0, rmax] (fine per thickness of the thinnest layer,
-    POINTS at most), without their part c / rho (c: frequencies, kernels). Sommerfeld integrals: a path around the branch points and poles,
-    whose part is a smooth function of rho, then the real axis in geometric steps of k and rho, so that J0(k * rho) and
-    the smooth end of the tail (at reach / rho) are rows of numbers. rmin: what counts as distance 0, over the thickness of
-    the board. It is the same for thin layers: a current in the layers over itself grows like log(rho) there, and the matrix
-    fill takes the value at 0 for the mean over a small area."""
+def tables(layers, keys, fs, rings, walls, c, rmax, r, nc=80, step=0.01, reach=150.0, big=400.0, dr=0.05, rmin=1 / 300):
+    """The kernels at the frequencies fs and the distances r, from 0 to rmax, without their part c / rho (c: frequencies,
+    kernels). Sommerfeld integrals: a path around the branch points and poles, whose part is a smooth function of rho, then
+    the real axis in geometric steps of k and rho, so that J0(k * rho) and the smooth end of the tail (at reach / rho) are
+    rows of numbers. rmin: what counts as distance 0, over the thickness of the board. It is the same for thin layers: a
+    current in the layers over itself grows like log(rho) there, and the matrix fill takes the value at 0 for the mean over
+    a small area."""
     w = 2 * np.pi * np.asarray(fs)
     h, H = layers.h.min(), layers.z[-1]
     k1 = abs(w / C0 * np.sqrt(np.append(layers.er, 1))[:, None]).max()
@@ -230,22 +230,23 @@ def tables(layers, keys, fs, rings, walls, c, rmax, fine, nc=80, step=0.01, reac
     Q[:, :8] *= END
     T = lower + Q @ (J[i - m * np.arange(nr) + m * (nr - 1)] * window[i - end + ni])
     q = 0.5 * (k0 + k1)
-    r = np.linspace(0, rmax, min(max(int(rmax / h * fine), 400), max(int(rmax / H * 25), POINTS)))
     T = CubicSpline(np.log(rho[::-1]), (T * np.exp(1j * q * rho))[:, ::-1], axis=1)(np.log(np.maximum(r, rho[-1])))
     T = (T * np.exp(-1j * q * r)).reshape(len(fs), -1, len(r))
     return (T - c[..., None] / np.sqrt(r ** 2 + 4 * H * H)) / (2 * np.pi)
 
 
 class Kernels:
-    """All kernels of a board times the frequency, as tables for boardfill.
+    """All kernels of a board times the frequency, as tables for boardfill: value, slope and curvature at nodes with
+    distances (r) that grow in steps of du, from the LEVEL-th on COARSER times as long, and the same again, see
+    boardfill.node. The kernels are smooth on the scale of the distance, so the error is the same everywhere.
 
     Parts c / sqrt(rho^2 + z^2), the charge itself and its next images in the faces of the layers, are integrated exactly
     for close pairs; a second table without them serves these."""
 
-    def __init__(self, layers, fs, rings, walls, rmax, fine=None, far=0.0):
+    def __init__(self, layers, fs, sheets, rings, walls, rmax, fine=None, far=0.0):
         fine = fine or (25 if layers.N == 1 else 12)
         self.far = far
-        self.keys = names(layers.N, len(rings), len(walls))
+        self.keys = names(layers.N, sheets, len(rings), len(walls))
         self.at = {k: i for i, k in enumerate(self.keys)}
         w = 2 * np.pi * np.asarray(fs)
         self.images = {k: {d: c * fs / (2 * np.pi) for d, c in x.items()}
@@ -253,54 +254,58 @@ class Kernels:
         c = np.zeros((len(fs), len(self.keys)), complex)
         for k, x in self.images.items():
             c[:, self.at[k]] = x[0.0] / fs * 2 * np.pi
-        T = tables(layers, self.keys, fs, rings, walls, c, rmax, fine)
-        self.du = rmax / (T.shape[2] - 1)
-        self.T = T * np.reshape(fs, (-1, 1, 1))
+        n = min(max(int(rmax / layers.h.min() * fine), 400), max(int(rmax / layers.z[-1] * 25), POINTS)) - 1
+        self.du = du = rmax / n
+        self.nodes = k = np.concatenate([np.arange(LEVEL + 1), COARSER * np.arange(LEVEL + 1),
+                                         COARSER ** 2 * np.arange(n // COARSER ** 2 + 2)])
+        steps, at = np.unique(np.concatenate([np.maximum(k - 1, 0), k, k + 1]), return_inverse=True)
+        T = tables(layers, self.keys, fs, rings, walls, c, rmax, np.minimum(steps, n) * du) * np.reshape(fs, (-1, 1, 1))
+        a, m, b = T[:, :, at].reshape(len(fs), len(self.keys), 3, -1).transpose(2, 1, 3, 0)
+        self.T = np.stack([m, (b - a) / (2 * du), (b - 2 * m + a) / du ** 2])  # (3, kernels, nodes, frequencies)
+        self.T[1, :, 0], self.T[2, :, 0] = (b - m)[:, 0] / du, 0
 
-    def table(self, names, reach):
-        """Table of the kernels (names, or None) at all distances, the factors c of their c / rho parts, the table without
-        the images for distances up to reach, factors and heights of the images."""
-        k, du, size = (len(names) + 1) // 2, self.du, self.T.shape[2]
-        n = min(int(reach / du) + 2, size)
-        full = np.zeros((size, k, 3, 2, 8), np.float32)
-        terms, r = [], np.arange(n) * du
+    def table(self, names):
+        """Table of the kernels (names, or None), the factors c of their c / rho parts, the table without the images, factors
+        and heights of the images."""
+        k, r = (len(names) + 1) // 2, self.nodes * self.du
+        full = np.zeros((len(r), k, 3, 2, 2 * NF), np.float32)
+        terms = []
         for i, x in enumerate(names):
             if x:
-                y = self.T[:, self.at[x]]
-                y = np.concatenate([y.real, y.imag]).T
-                full[:, i // 2, 0, i % 2, :2 * NF] = y
-                full[1:-1, i // 2, 1, i % 2, :2 * NF] = (y[2:] - y[:-2]) / (2 * du)
-                full[0, i // 2, 1, i % 2, :2 * NF] = (y[1] - y[0]) / du
-                full[1:-1, i // 2, 2, i % 2, :2 * NF] = (y[2:] - 2 * y[1:-1] + y[:-2]) / du ** 2
+                y = self.T[:, self.at[x]].transpose(1, 0, 2)
+                full[:, i // 2, :, i % 2, :NF], full[:, i // 2, :, i % 2, NF:] = y.real, y.imag
                 terms += [(z, i, np.concatenate([v.real, v.imag])) for z, v in self.images.get(x, {}).items() if abs(v).any()]
-        rest = full[:n].copy()
+        rest = full.copy()
         size = {}
         for z, i, v in terms:
             size[z] = max(size.get(z, 0), abs(v).max() / max(abs(c).max() for _, j, c in terms if j == i))
         heights = sorted(size)
         first = IMAGES + (heights[:1] == [0])
         heights = heights[:first] + [z for z in heights[first:] if z < self.far and size[z] > 0.01]
-        cs = np.zeros((len(heights), k, 2, 8), np.float32)
+        cs = np.zeros((len(heights), k, 2, 2 * NF), np.float32)
         for z, i, v in terms:
             if z not in heights:
                 continue
-            cs[heights.index(z), i // 2, i % 2, :2 * NF] = v
+            cs[heights.index(z), i // 2, i % 2] = v
             if z:
                 R = 1 / (r * r + z * z)
                 s = np.sqrt(R)
-                rest[:, i // 2, :, i % 2, :2 * NF] -= np.stack([s, -r * R * s, (2 * r * r - z * z) * R * R * s],
-                                                               1)[:, :, None] * v
-        one = cs[0] if heights and heights[0] == 0 else np.zeros((k, 2, 8), np.float32)
+                rest[:, i // 2, :, i % 2] -= np.stack([s, -r * R * s, (2 * r * r - z * z) * R * R * s], 1)[:, :, None] * v
+        one = cs[0] if heights and heights[0] == 0 else np.zeros((k, 2, 2 * NF), np.float32)
         return full, one, rest, cs, np.array(heights, float)
 
     def between(self, p, q, *sums, pool):
         """Sums over the points q: for every (kernel, x) in sums the kernel times x (q, ...), at the points p and the
         frequencies (p, ..., NF). pool: executor that shares the work."""
         def part(p):
-            u = np.sqrt((p[:, :1] - q[:, 0]) ** 2 + (p[:, 1:] - q[:, 1]) ** 2) / self.du
-            i = np.minimum(u.astype(np.int32), self.T.shape[2] - 2)
-            u -= i
-            return [np.stack([(t[i] * (1 - u) + t[i + 1] * u) @ x for t in self.T[:, self.at[name]]], -1)
-                    for name, x in sums]
+            s = np.sqrt((p[:, :1] - q[:, 0]) ** 2 + (p[:, 1:] - q[:, 1]) ** 2) / self.du
+            level = (s > LEVEL).astype(np.int32) + (s > LEVEL * COARSER)
+            i = (s / np.array([1, COARSER, COARSER ** 2])[level] + 0.5).astype(np.int32) + level * (LEVEL + 1)
+            d = (s - self.nodes[i]) * self.du
+            out = []
+            for name, x in sums:
+                a, b, c = self.T[:, self.at[name]]
+                out.append(np.stack([(a[:, f][i] + d * (b[:, f][i] + 0.5 * d * c[:, f][i])) @ x for f in range(NF)], -1))
+            return out
         step = max(16, 10 ** 5 // len(q))
         return [np.concatenate(x) for x in zip(*pool.map(part, [p[k:k + step] for k in range(0, len(p), step)]))]

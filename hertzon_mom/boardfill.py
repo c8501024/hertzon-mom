@@ -1,8 +1,12 @@
-"""Matrix of the board solver (board.py): all pairs of triangles, up to three kernels at three frequencies in one pass.
+"""Matrix of the board solver (board.py): all pairs of triangles, up to three kernels at four frequencies in one pass.
 
-An entry of the matrix Y is six floats: the real parts at the three frequencies, then the imaginary parts. A kernel
-table holds value, slope and curvature at equidistant distances, 16 floats each: eight (six used) for the vector part of
-the coupling, eight for the charge part. Blocks with vertical currents have a second table entry for them.
+An entry of the matrix Y is eight floats: the real parts at the four frequencies, then the imaginary parts. A kernel
+table holds value, slope and curvature at a row of distances (node), 16 floats each: eight for the vector part of the
+coupling, eight for the charge part. Blocks with vertical currents have a second table entry for them.
+
+The matrix is symmetric, and little more than its upper half is stored: row a from column low[a] on, the entry (a, b)
+at 8 * (start[a] + b). Rows and columns are the unknowns of the board; an edge function of a triangle may belong to several
+of them, or to a part (T in Board.number).
 
 The elements of all parts lie one after the other in the arrays of E, see board.Elements. Every thread calls work with
 the same arguments and takes chunks of triangles until none is left; rows of the matrix are added under a lock.
@@ -12,10 +16,12 @@ import math
 import numba as nb
 import numpy as np
 
-from .simd import D8, F8, F16, add_packed, double, high, load8, load16, log8, low, pick, pointer, shift, single, \
-    splat8, sqrt8, store, swap, take, total, whole
+from .boardkernels import COARSER, LEVEL
+from .simd import D8, F8, F16, double, high, load8, load16, log8, low, pick, pointer, shift, single, splat8, sqrt8, \
+    store, swap, take, total, turn, whole
 
 CHUNK = 8                                        # triangles per chunk
+BLOCK = 4                                        # vectors that product takes at once
 OPTIONS = dict(nogil=True, fastmath=True, error_model='numpy')
 jit = nb.njit(cache=True, **OPTIONS)
 inline = nb.njit(forceinline=True, **OPTIONS)
@@ -45,7 +51,7 @@ def angle(y, x):
 @inline
 def side(ax, ay, bx, by, Ra, Rb, z, X, Y):
     """What the side from a to b adds to the potential: height times log term, the two parts of the moment, and the
-    factors of the solid angle."""
+    factors of the solid angle; then the log term alone and the direction of the side."""
     sx, sy = bx - ax, by - ay
     L = math.sqrt(sx * sx + sy * sy)
     sx /= L
@@ -62,7 +68,14 @@ def side(ax, ay, bx, by, Ra, Rb, z, X, Y):
     F = log8(pick(n1, A1, one) * pick(p2, A2, one) / (pick(n1, one, A1) * pick(p2, one, A2) * pick(n1 & p2, h2, one)))
     k = 0.5 * (h2 * F + l2 * Rb - l1 * Ra)
     x1, x2, y1, y2 = h2 + z * Ra, h2 + z * Rb, h * l1, h * l2
-    return h * F, k * sy, 0.0 - k * sx, x1 * x2 + y1 * y2, x1 * y2 - x2 * y1, x1 * x2
+    return h * F, k * sy, 0.0 - k * sx, x1 * x2 + y1 * y2, x1 * y2 - x2 * y1, x1 * x2, F, sx, sy
+
+
+@inline
+def solid(u0, w0, f0, u1, w1, f1, u2, w2, f2):
+    """Solid angle of a triangle from the factors of its sides: their angles add."""
+    re, im = (u0 * u1 - w0 * w1) / (f0 * f1), (u0 * w1 + w0 * u1) / (f0 * f1)
+    return angle((re * w2 + im * u2) / f2, (re * u2 - im * w2) / f2)
 
 
 @inline
@@ -76,13 +89,12 @@ def potential(v0, v1, v2, v3, v4, v5, X, Y, z):
     R1 = sqrt8(a * a + b * b + zz)
     a, b = v4 - X, v5 - Y
     R2 = sqrt8(a * a + b * b + zz)
-    a0, bx0, by0, u0, w0, f0 = side(v0, v1, v2, v3, R0, R1, z, X, Y)
-    a1, bx1, by1, u1, w1, f1 = side(v2, v3, v4, v5, R1, R2, z, X, Y)
-    a2, bx2, by2, u2, w2, f2 = side(v4, v5, v0, v1, R2, R0, z, X, Y)
+    a0, bx0, by0, u0, w0, f0, _, _, _ = side(v0, v1, v2, v3, R0, R1, z, X, Y)
+    a1, bx1, by1, u1, w1, f1, _, _, _ = side(v2, v3, v4, v5, R1, R2, z, X, Y)
+    a2, bx2, by2, u2, w2, f2, _, _, _ = side(v4, v5, v0, v1, R2, R0, z, X, Y)
     a = a0 + a1 + a2
-    if z > 0:                                    # solid angle: product of the six factors, their angles add
-        re, im = (u0 * u1 - w0 * w1) / (f0 * f1), (u0 * w1 + w0 * u1) / (f0 * f1)
-        a = a - z * angle((re * w2 + im * u2) / f2, (re * u2 - im * w2) / f2)
+    if z > 0:
+        a = a - z * solid(u0, w0, f0, u1, w1, f1, u2, w2, f2)
     return a, bx0 + bx1 + bx2, by0 + by1 + by2
 
 
@@ -123,13 +135,26 @@ def close_pair(ci, di, Hi, Pi, si, li, wi, cj, dj, Hj, Pj, sj, lj, wj, z):
 
 
 @inline
+def node(s):
+    """Number of the node of a kernel table next to a distance of s steps, and how many steps it is away (Kernels)."""
+    if s < LEVEL:
+        k = int(s + 0.5)
+        return k, s - k
+    if s < LEVEL * COARSER:
+        k = int(s / COARSER + 0.5)
+        return LEVEL + 1 + k, s - COARSER * k
+    k = int(s / COARSER ** 2 + 0.5)
+    return 2 * (LEVEL + 1) + k, s - COARSER ** 2 * k
+
+
+@inline
 def distant(tab, cc, dx, dy, idu, du, Sp, Sq, nv, singular):
     """Moments of the kernels over a pair with some distance: expansion to second order about the centroids."""
     R = math.sqrt(dx * dx + dy * dy)
     ir = 1 / R
-    ux, uy, s = dx * ir, dy * ir, R * idu
-    k = int(s + 0.5)
-    t = (s - k) * du
+    ux, uy = dx * ir, dy * ir
+    k, t = node(R * idu)
+    t *= du
     pxx, pxy, pyy, qxx, qxy, qyy = Sp[0], Sp[1], Sp[2], Sq[0], Sq[1], Sq[2]
     px, py, qx, qy = pxx * ux + pxy * uy, pxy * ux + pyy * uy, qxx * ux + qxy * uy, qxy * ux + qyy * uy
     P = ux * (px + qx) + uy * (py + qy)
@@ -166,16 +191,19 @@ def rule(tab, cc, cx, cy, idu, du, p, wp, np_, sp, q, wq, nq, sq, nv, full, room
     """The same with np_ points on p and nq points on q (x..., then y... after sp and sq numbers); full: with the c / R
     part. room, index: space for 16 floats and 8 integers per vector of points."""
     zero = low(load16(cc, 0)) * 0.0
+    unit, near1, near2, near3, near4 = zero + 1.0, LEVEL, LEVEL * COARSER, 1 / COARSER ** 2, 1 / COARSER
     g, px, py, qx, qy, dd, z = load16(cc, 0) * 0.0, zero, zero, zero, zero, zero, zero
     for a in range(np_):
         X, Y = cx + p[a], cy + p[sp + a]
         for j in range(0, nq, 8):
             u, v = X - load8(q, j), Y - load8(q, sq + j)
             R = sqrt8(u * u + v * v)
-            s = R * idu
-            k = whole(s + 0.5)
-            store(index, j, k)
-            store(room, j, (s - single(k)) * du)
+            s = R * idu                          # as in node
+            one, two = s > near1, s > near2
+            f = pick(two, unit * near3, pick(one, unit * near4, unit))
+            k = single(whole(s * f + 0.5))
+            store(index, j, whole(k + pick(two, unit * 2.0 * (LEVEL + 1), pick(one, unit * (LEVEL + 1), zero))))
+            store(room, j, (s - k / f) * du)
             store(room, 32 + j, 1.0 / R)
         s0, sx, sy, z0 = g * 0.0, zero, zero, zero
         for j in range(nq):
@@ -207,14 +235,16 @@ def rule(tab, cc, cx, cy, idu, du, p, wp, np_, sp, q, wq, nq, sq, nv, full, room
 
 
 @jit
-def work(Y, N, lock, counter, chunks, parts, blocks, c_, d_, H_, P_, S_, s_, l_, l2_, f_, g_, w_, tables, heights, idu,
-         near, mid, big, wide_):
-    """One thread of the fill. parts: first element, elements, functions, matrix row of the first function and of the
-    first vertical pulse. blocks: the parts p and q, symmetric, vertical currents (0 none, 1 charge of p over pulses of
-    q, 2 pulses over pulses), images and where in `tables` the tables, the factors c of the c / rho parts, the tables
-    without the images and the factors of the images start, and where in `heights` the heights of the images. Pairs
-    further than near (mid) times their longest side are expanded (take 7 x 7 points). s_, l_: points of the rules with 7
-    and 28 points about the centroids, l2_ the same as doubles, w_: their weights, per part 8 + 32 numbers."""
+def work(Y, start, lowest, to, unknown, share, lock, counter, chunks, parts, blocks, c_, d_, H_, P_, S_, s_, l_, l2_, f_, g_,
+         w_, tables, heights, idu, near, mid, big, wide_):
+    """One thread of the fill. parts: first element, elements, functions, those that are unknowns of their own (the first
+    ones), row in T of the first function and of the first vertical pulse, pulses that are unknowns of their own. T (to,
+    unknown, share: a sparse matrix by rows): the unknowns that a function or pulse belongs to. blocks: the parts p and q,
+    symmetric, vertical currents (0 none, 1 charge of p over pulses of q, 2 pulses over pulses), images and where in
+    `tables` the tables, the factors c of the c / rho parts, the tables without the images and the factors of the images
+    start, and where in `heights` the heights of the images. Pairs further than near (mid) times their longest side are
+    expanded (take 7 x 7 points). s_, l_: points of the rules with 7 and 28 points about the centroids, l2_ the same as
+    doubles, w_: their weights, per part 8 + 32 numbers."""
     buf_, map_ = np.empty(8 * big, np.float32), np.full(wide_, -1, np.int32)
     room_, index_ = np.empty(64, np.float32), np.empty(32, np.int32)
     buf, map, room, index = pointer(buf_), pointer(map_), pointer(room_), pointer(index_)
@@ -232,8 +262,9 @@ def work(Y, N, lock, counter, chunks, parts, blocks, c_, d_, H_, P_, S_, s_, l_,
         b, i0, i1 = chunks[n, 0], chunks[n, 1], chunks[n, 2]
         ip, iq, sym, Z, images = blocks[b, 0], blocks[b, 1], blocks[b, 2], blocks[b, 3], blocks[b, 4]
         o_tab, o_c, o_rest, o_cs, o_h = blocks[b, 5], blocks[b, 6], blocks[b, 7], blocks[b, 8], blocks[b, 9]
-        p0, pn, p_first, p_pulse = parts[ip, 0], parts[ip, 2], parts[ip, 3], parts[ip, 4]
-        q0, qt, qn, q_first, q_pulse = parts[iq, 0], parts[iq, 1], parts[iq, 2], parts[iq, 3], parts[iq, 4]
+        p0, pn, p_first, p_pulse = parts[ip, 0], parts[ip, 2], parts[ip, 4], parts[ip, 5]
+        q0, qt, qn, q_own, q_first, q_pulse, q_up = (parts[iq, 0], parts[iq, 1], parts[iq, 2], parts[iq, 3], parts[iq, 4],
+                                                     parts[iq, 5], parts[iq, 6])
         nv = 1 if Z == 0 else 2
         tab, cc, rest = shift(T, o_tab), shift(T, o_c), shift(T, o_rest)
         singular = False
@@ -311,131 +342,184 @@ def work(Y, N, lock, counter, chunks, parts, blocks, c_, d_, H_, P_, S_, s_, l_,
                     E = w * (e0 + ax[k] * qx + ay[k] * qy)
                     Ex, Ey = w * (ax[k] * a + px), w * (ay[k] * a + py)
                     for l in range(3):
-                        to = 8 * (base[k] + F[3 * o + l])
-                        store(buf, to, load8(buf, to) + gl[l] * (E + bx[l] * Ex + by[l] * Ey))
+                        at = 8 * (base[k] + F[3 * o + l])
+                        store(buf, at, load8(buf, at) + gl[l] * (E + bx[l] * Ex + by[l] * Ey))
                     if Z == 1:
-                        to = 8 * (base[k] + nc + j)
-                        store(buf, to, load8(buf, to) + (4 * w) * z)
+                        at = 8 * (base[k] + nc + j)
+                        store(buf, at, load8(buf, at) + (4 * w) * z)
                 if Z == 2:
-                    to = 8 * (vert + (i - i0) * qt + j)
-                    store(buf, to, load8(buf, to) + half * z)
-        # add the rows to the matrix: eight floats per entry here, six there
-        for r in range(nr + (i1 - i0 if Z == 2 else 0)):
-            row = p_first + rows[r] if r < nr else p_pulse + i0 + r - nr
-            while swap(shift(L, row), 1):
-                pass
-            if r < nr:
-                add_row(shift(mat, 6 * (row * N + q_first)), shift(buf, 8 * r * wide), qn)
-                if Z == 1:
-                    add_row(shift(mat, 6 * (row * N + q_pulse)), shift(buf, 8 * (r * wide + nc)), qt)
-            else:
-                add_row(shift(mat, 6 * (row * N + q_pulse)), shift(buf, 8 * (vert + (r - nr) * qt)), qt)
-            swap(shift(L, row), 0)
+                    at = 8 * (vert + (i - i0) * qt + j)
+                    store(buf, at, load8(buf, at) + half * z)
+        for r in range(nr + (i1 - i0 if Z == 2 else 0)):  # add the rows to those of their unknowns
+            up = r >= nr
+            row = p_pulse + i0 + r - nr if up else p_first + rows[r]
+            src = shift(buf, 8 * (vert + (r - nr) * qt) if up else 8 * r * wide)
+            for e in range(to[row], to[row + 1]):
+                u, w = unknown[e], share[e]
+                dst = shift(mat, 8 * start[u])
+                while swap(shift(L, u), 1):
+                    pass
+                if not up:
+                    add_row(dst, src, w, lowest[u], q_own, qn, q_first, to, unknown, share)
+                if Z:
+                    add_row(dst, src if up else shift(src, 8 * nc), w, lowest[u], q_up, qt, q_pulse, to, unknown, share)
+                swap(shift(L, u), 0)
     return buf_.size + map_.size + room_.size + index_.size  # numba frees arrays after their last use, pointers or not
 
 
 @inline
-def add_row(dst, src, n):
-    m = 0
-    while m + 8 <= n:
-        add_packed(shift(dst, 6 * m), shift(src, 8 * m))
-        m += 8
-    for m in range(m, n):
-        for k in range(6):
-            dst[6 * m + k] += src[8 * m + k]
+def add_row(dst, src, w, lowest, own, n, first, to, unknown, share):
+    """dst += w * src for the n functions or pulses from row `first` of T on, of which the first `own` are unknowns of their
+    own. src is empty for unknowns below lowest."""
+    if own:
+        u = unknown[to[first]]
+        for m in range(max(lowest - u, 0), own):
+            store(dst, 8 * (u + m), load8(dst, 8 * (u + m)) + w * load8(src, 8 * m))
+    for m in range(own, n):
+        for e in range(to[first + m], to[first + m + 1]):
+            u = 8 * unknown[e]
+            store(dst, u, load8(dst, u) + (w * share[e]) * load8(src, 8 * m))
 
 
 @jit
-def mirror(Y, N, counter, mid, M, scale):
-    """Y + Y^T in place, tile by tile, and its middle frequency for the first M unknowns as a complex matrix, rows and
-    columns times scale. Every thread calls it with the same arguments."""
-    B = 48
-    T = (N + B - 1) // B
+def fold(Y, start, lowest, counter):
+    """Y + Y^T: adds what the fill has put below the diagonal to the upper half, and doubles the diagonal."""
+    B, n, mat = 64, len(lowest), pointer(Y)
     while True:
-        k = take(pointer(counter), 1)
-        if k >= T * (T + 1) // 2:
+        j0 = B * take(pointer(counter), 1)       # columns, which are the rows below the diagonal
+        if j0 >= n:
             break
-        I = 0
-        while k >= T - I:
-            k -= T - I
-            I += 1
-        i0 = I * B
-        j0 = i0 + k * B
-        for i in range(i0, min(i0 + B, N)):
-            for j in range(max(j0, i), min(j0 + B, N)):
-                a, b = 6 * (i * N + j), 6 * (j * N + i)
-                for m in range(6):
-                    Y[a + m] = Y[b + m] = Y[a + m] + Y[b + m]
-                if j < M:
-                    w = scale[i] * scale[j]
-                    mid[i, j] = mid[j, i] = complex(w * Y[a + 1], w * Y[a + 4])
+        for i0 in range(0, j0 + 1, B):
+            for j in range(j0, min(j0 + B, n)):
+                r = shift(mat, 8 * start[j])
+                for i in range(max(i0, lowest[j]), min(i0 + B, j + 1)):
+                    k = 8 * (start[i] + j)
+                    store(mat, k, load8(mat, k) + load8(r, 8 * i))
+    return Y.size
 
 
 @jit
-def product(Y, N, counter, M, x, y):
-    """y = Y x for the three frequencies and the first M unknowns, sums in double precision; x (M), y (M, 3)."""
-    p = pointer(Y)
+def middle(Y, start, counter, weights, scale, out):
+    """Upper half of the matrix at the frequency with these weights of the four, rows and columns times scale."""
+    n, mat = len(out), pointer(Y)
     while True:
         i0 = 16 * take(pointer(counter), 1)
-        if i0 >= M:
+        if i0 >= n:
             break
-        for i in range(i0, min(i0 + 16, M)):
-            r = shift(p, 6 * i * N)
-            a = double(load8(r, 0)) * 0.0
-            b = a
-            for j in range(M):                   # the last entry reads two floats of the next one
-                v = double(load8(r, 6 * j))
-                a += v * x[j].real
-                b += v * x[j].imag
-            s = np.empty(8)
-            t = np.empty(8)
-            store(pointer(s), 0, a)
-            store(pointer(t), 0, b)
-            for k in range(3):
-                y[i, k] = complex(s[k] - t[k + 3], t[k] + s[k + 3])
+        for i in range(i0, min(i0 + 16, n)):
+            r = shift(mat, 8 * start[i])
+            for j in range(i, n):
+                x = y = np.float32(0)
+                for k in range(4):
+                    x += weights[k] * r[8 * j + k]
+                    y += weights[k] * r[8 * j + 4 + k]
+                w = scale[i] * scale[j]
+                out[i, j] = complex(w * x, w * y)
+    return Y.size
 
 
 @jit
-def facing(X, P, fn, g, h, counter, A):
-    """Matrix A, x and y of every point as rows: twice the tangential magnetic field that the functions on the triangles P
-    make at the points X, h away from their plane. This is their current averaged with the weight h / (2 pi R^3)."""
+def product(Y, start, counter, N, x_, y_):
+    """y += Y x for the upper half Y of the symmetric matrix, the first N unknowns and BLOCK vectors: x (N, 2, BLOCK) real
+    and imaginary parts, y (N, BLOCK, 8) the four frequencies as in Y, one per thread. Sums in double precision."""
+    B, C, mat, x, y = 16, 256, pointer(Y), pointer(x_), pointer(y_)
     while True:
-        i0 = 16 * take(pointer(counter), 1)
-        if i0 >= len(X):
+        i0 = B * take(pointer(counter), 1)
+        if i0 >= N:
             break
-        for i in range(i0, min(i0 + 16, len(X))):
-            x, y = X[i, 0], X[i, 1]
-            for t in range(len(P)):
-                (ax, ay), (bx, by), (cx, cy) = P[t]
-                mx, my = (ax + bx + cx) / 3 - x, (ay + by + cy) / 3 - y
-                area = ((bx - ax) * (cy - ay) - (by - ay) * (cx - ax)) / 2
-                size = max((ax - x - mx) ** 2 + (ay - y - my) ** 2, (bx - x - mx) ** 2 + (by - y - my) ** 2,
-                           (cx - x - mx) ** 2 + (cy - y - my) ** 2)
-                d = mx * mx + my * my + h * h
-                if d > 25 * size:                # far away: all at the centroid
-                    w = h * area / (d * math.sqrt(d))
-                    sx, sy = mx * w, my * w
-                else:                            # exact: solid angle, and the logarithms of the sides
-                    w = sx = sy = 0.0
-                    for k in range(3):
-                        px, py = P[t, k, 0] - x, P[t, k, 1] - y
-                        ux, uy = P[t, (k + 1) % 3, 0] - x - px, P[t, (k + 1) % 3, 1] - y - py
-                        L = math.sqrt(ux * ux + uy * uy)
-                        ux, uy = ux / L, uy / L
-                        l1, q = px * ux + py * uy, px * uy - py * ux
-                        l2, z = l1 + L, q * q + h * h
-                        R1, R2 = math.sqrt(l1 * l1 + z), math.sqrt(l2 * l2 + z)
-                        F = math.log((R2 + l2) / (R1 + l1)) if l1 > 0 else math.log((R1 - l1) * (R2 + l2) / z) if l2 > 0 \
-                            else math.log((R1 - l1) / (R2 - l2))
-                        sx -= h * uy * F
-                        sy += h * ux * F
-                        w += math.atan2(q * l2, z + h * R2) - math.atan2(q * l1, z + h * R1)
-                for j in range(3):
-                    f = fn[t, j]
-                    if f < A.shape[1]:
-                        a = g[t, j] / (4 * np.pi * area)
-                        A[2 * i, f] += a * ((x - P[t, j, 0]) * w + sx)
-                        A[2 * i + 1, f] += a * ((y - P[t, j, 1]) * w + sy)
+        for j0 in range(i0, N, C):
+            for i in range(i0, min(i0 + B, N)):
+                r, xi, yi = shift(mat, 8 * start[i]), shift(x, 8 * i), shift(y, 32 * i)
+                p0, p1, p2, p3, q0, q1, q2, q3 = xi[0], xi[1], xi[2], xi[3], xi[4], xi[5], xi[6], xi[7]
+                a0, a1, a2, a3 = load8(yi, 0), load8(yi, 8), load8(yi, 16), load8(yi, 24)
+                if j0 <= i:                      # the diagonal
+                    v = double(load8(r, 8 * i))
+                    t = turn(v)
+                    a0 += p0 * v + q0 * t
+                    a1 += p1 * v + q1 * t
+                    a2 += p2 * v + q2 * t
+                    a3 += p3 * v + q3 * t
+                for j in range(max(j0, i + 1), min(j0 + C, N)):
+                    v = double(load8(r, 8 * j))
+                    t = turn(v)
+                    xj, yj = shift(x, 8 * j), shift(y, 32 * j)
+                    a0 += xj[0] * v + xj[4] * t
+                    a1 += xj[1] * v + xj[5] * t
+                    a2 += xj[2] * v + xj[6] * t
+                    a3 += xj[3] * v + xj[7] * t
+                    store(yj, 0, load8(yj, 0) + p0 * v + q0 * t)
+                    store(yj, 8, load8(yj, 8) + p1 * v + q1 * t)
+                    store(yj, 16, load8(yj, 16) + p2 * v + q2 * t)
+                    store(yj, 24, load8(yj, 24) + p3 * v + q3 * t)
+                store(yi, 0, a0)
+                store(yi, 8, a1)
+                store(yi, 16, a2)
+                store(yi, 24, a3)
+    return Y.size + x_.size + y_.size
+
+
+@jit
+def facing(X, weight, P, fn, g, h, m, first, counter, A):
+    """Matrix A, x and y of every point as rows, times the weight of the point: twice the tangential magnetic field that
+    the m functions fn (columns from first on) on the triangles P make at the points X, h away from their plane. This is
+    their current averaged with the weight h / (2 pi R^3): exact, from the solid angle of the triangle and the logarithms
+    of its sides, for eight points at once."""
+    n = len(X)
+    x_, y_, wx_, wy_ = np.empty(8), np.empty(8), np.empty(8), np.empty(8)
+    x, y, wx, wy = pointer(x_), pointer(y_), pointer(wx_), pointer(wy_)
+    while True:
+        i0 = 8 * take(pointer(counter), 1)
+        if i0 >= n:
+            break
+        for k in range(8):
+            x[k], y[k] = X[min(i0 + k, n - 1), 0], X[min(i0 + k, n - 1), 1]
+        x8, y8 = load8(x, 0), load8(y, 0)
+        for t in range(len(P)):
+            ax, ay, bx, by, cx, cy = P[t, 0, 0], P[t, 0, 1], P[t, 1, 0], P[t, 1, 1], P[t, 2, 0], P[t, 2, 1]
+            area = ((bx - ax) * (cy - ay) - (by - ay) * (cx - ax)) / 2
+            u, v = ax - x8, ay - y8
+            Ra = sqrt8(u * u + v * v + h * h)
+            u, v = bx - x8, by - y8
+            Rb = sqrt8(u * u + v * v + h * h)
+            u, v = cx - x8, cy - y8
+            Rc = sqrt8(u * u + v * v + h * h)
+            _, _, _, u0, w0, f0, F0, x0, y0 = side(ax, ay, bx, by, Ra, Rb, h, x8, y8)
+            _, _, _, u1, w1, f1, F1, x1, y1 = side(bx, by, cx, cy, Rb, Rc, h, x8, y8)
+            _, _, _, u2, w2, f2, F2, x2, y2 = side(cx, cy, ax, ay, Rc, Ra, h, x8, y8)
+            w = solid(u0, w0, f0, u1, w1, f1, u2, w2, f2)
+            sx, sy = x8 * w - h * (y0 * F0 + y1 * F1 + y2 * F2), y8 * w + h * (x0 * F0 + x1 * F1 + x2 * F2)
+            for j in range(3):
+                f = fn[t, j]
+                if f < m:
+                    a = g[t, j] / (4 * np.pi * area)
+                    store(wx, 0, a * (sx - P[t, j, 0] * w))
+                    store(wy, 0, a * (sy - P[t, j, 1] * w))
+                    for k in range(min(8, n - i0)):
+                        A[2 * (i0 + k), first + f] += weight[i0 + k] * wx[k]
+                        A[2 * (i0 + k) + 1, first + f] += weight[i0 + k] * wy[k]
+    return x_.size + y_.size + wx_.size + wy_.size
+
+
+@jit
+def squared(A, counter, x_, y_):
+    """y += A^T A x for a matrix with a multiple of four rows and BLOCK complex vectors, x and y (columns of A, 2, BLOCK)."""
+    n, x, y, mat = A.shape[1], pointer(x_), pointer(y_), pointer(A)
+    while True:
+        i = 4 * take(pointer(counter), 1)
+        if i >= len(A):
+            break
+        r0, r1, r2, r3 = shift(mat, i * n), shift(mat, (i + 1) * n), shift(mat, (i + 2) * n), shift(mat, (i + 3) * n)
+        h0 = splat8(np.float32(0))
+        h1, h2, h3 = h0, h0, h0
+        for j in range(n):
+            v = load8(x, 8 * j)
+            h0 += r0[j] * v
+            h1 += r1[j] * v
+            h2 += r2[j] * v
+            h3 += r3[j] * v
+        for j in range(n):
+            store(y, 8 * j, load8(y, 8 * j) + r0[j] * h0 + r1[j] * h1 + r2[j] * h2 + r3[j] * h3)
+    return A.size + x_.size + y_.size
 
 
 @jit
