@@ -194,9 +194,10 @@ shorted arm, loops and lines were wrong below about 100 MHz. A sweep that starts
 now begins with a band from zero on. The currents that leave charges on the metal and those in closed loops are separate
 unknowns there, each with its own power of the frequency, and the resistance of the metal is a term of its own. The iteration
 starts from the direct currents in the metal, so that the milliohms of a trace are right at any tolerance. S agrees with a dense
-solution of the same matrix within 2e-4 from 1 kHz on. A ring of copper, 1 mm wide with a diameter of 20 mm, has 47.5 nH (47.4 nH
-by formula) and 32 mΩ at 1 kHz (31 mΩ), a printed coil with four turns on 40 × 40 mm 1.157 µH at 13.56 MHz (1.143 µH). The band
-takes 0.1 to 0.5 s on such boards.
+solution of the same matrix within 2e-4 from 1 kHz on. A ring of copper, 1 mm wide with a diameter of 20 mm, has 49.2 nH and
+31.5 mΩ at 1 kHz (by formula, for a current spread evenly, 48.8 nH and 31.0 mΩ) and 48.0 nH at 30 MHz (47.4 nH for a current that
+crowds at the edges), a printed coil with four turns on 40 × 40 mm 1.157 µH at 13.56 MHz (1.143 µH). The band takes 0.1 to 0.5 s
+on such boards.
 
 **Vias.** The current density around a via falls with the distance from it, which would take many small triangles on every
 layer that the via passes. Large triangles that meet in the centre of the via surround it instead. They have the usual

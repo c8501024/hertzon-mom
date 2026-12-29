@@ -37,11 +37,12 @@ def test_loop_is_a_coil_with_the_resistance_of_its_copper():
     a, w = 10e-3, 1e-3
     z = impedance(BoardModel(loop(), 4.4, 0.02, sigma=SIGMA, fmax=2e9).sweep(F, power=False).s[:, 0, 0])
     assert z[:2].real == pytest.approx(2 * np.pi * a / (SIGMA * w * 35e-6), rel=0.03)
-    # a strip is as good as a wire with a quarter of its width as radius
-    L = MU0 * a * (np.log(8 * a / (w / 4)) - 2)
-    assert z.imag / (2 * np.pi * F) == pytest.approx(L, rel=0.05)
+    # a strip is as good as a thin wire. Its radius is a quarter of the width where the current crowds at the edges, and
+    # exp(-3/2) times the width where it is spread evenly
+    L = MU0 * a * (np.log(8 * a / (w * np.array([np.exp(-1.5), 1 / 4]))) - 2)
+    assert z.imag[[0, -1]] / (2 * np.pi * F[[0, -1]]) == pytest.approx(L, rel=0.02)
     ideal = impedance(BoardModel(loop(), 4.4, 0.02, fmax=2e9).sweep(F, power=False).s[:, 0, 0])
-    assert ideal.imag / (2 * np.pi * F) == pytest.approx(L, rel=0.01)
+    assert ideal.imag / (2 * np.pi * F) == pytest.approx(np.full(len(F), L[1]), rel=0.01)
     assert abs(ideal.real).max() < 1e-3
 
 
