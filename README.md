@@ -15,7 +15,7 @@ There are two solvers:
 |---|---|---|
 | Substrate and ground | infinite | end at the edge of the board, any outline |
 | Layers | several, with inner ground planes | one, metal on both faces |
-| Good for | filters, couplers, feed networks, multilayer boards, large arrays | small boards, antennas at the board edge, ground planes of any shape or none |
+| Good for | multilayer boards, large arrays and feed networks | boards with one layer: small antennas, antennas at the board edge, slotted grounds, filters |
 | Ports | feed line with its own impedance | lumped, from the ground to the line or across a gap |
 
 ![Hairpin filter, MoM against 3D FEM](docs/img/hairpin_accurate.png)
@@ -159,11 +159,11 @@ from hertzon_mom import BoardModel
 
 board = box(0, 0, 30e-3, 45e-3)
 ground = box(0, 0, 30e-3, 40e-3)                       # the antenna sits beside the ground, 1 mm from the edge
-arm = box(8.1e-3, 43.2e-3, 29e-3, 44e-3)
-short = box(8.1e-3, 40e-3, 8.9e-3, 44e-3)
-feed = box(10.9e-3, 40.5e-3, 11.7e-3, 43.2e-3)
+arm = box(8.5e-3, 43.2e-3, 29e-3, 44e-3)
+short = box(8.5e-3, 40e-3, 9.3e-3, 44e-3)
+feed = box(11.3e-3, 40.5e-3, 12.1e-3, 43.2e-3)
 geo = dict(h=1.6e-3, board=board, polys=[ground, arm, short, feed],
-           ports=[dict(name="1", ref=[11.3e-3, 40e-3], dir=[0, 1], width=0.8e-3, gap=0.5e-3)])
+           ports=[dict(name="1", ref=[11.7e-3, 40e-3], dir=[0, 1], width=0.8e-3, gap=0.5e-3)])
 
 r = BoardModel(geo, eps_r=4.4, tand=0.02, sigma=5.8e7).sweep(np.linspace(2e9, 3e9, 201))
 k = abs(r.s[:, 0, 0]).argmin()
@@ -229,41 +229,53 @@ connect the two faces.
 
 ### Boards of finite size
 
-Antennas on 1.6 mm FR4 (ε_r 4.4, tan δ 0.02) with a lumped port, 201 frequencies including the power balance, on four
-cores of a cloud computer. The ground covers the whole board under the patches and ends beside the inverted-F antenna.
-FEM time and efficiency belong to an adaptive solution with ΔS = 0.02. S11 is compared with meshes refined beyond that,
-in the third row with the adaptive solution itself:
+Antennas on 1.6 mm FR4 (ε_r 4.4, tan δ 0.02) with 35 µm copper and a lumped port, 201 frequencies including the power
+balance, on four cores of a cloud computer. The ground covers the whole board under the patches and ends beside the
+inverted-F antenna. *FEM* is the adaptive 3D FEM of Hertzon 0.5 with ΔS = 0.02; its time is that of the whole analysis,
+the time of the MoM that of the sweep. *Fine FEM* is a mesh refined far beyond that, with 87,000 to 126,000 tetrahedra:
 
-| Antenna | Unknowns | Time, MoM / FEM | Resonance, MoM / FEM | Largest difference of S11 | Radiation efficiency at 2.45 GHz, MoM / FEM |
+| Antenna | Unknowns | Time, MoM / FEM | Resonance, MoM / FEM / fine FEM | Largest difference of S11 from the fine FEM | Radiation efficiency at 2.45 GHz, MoM / FEM / fine FEM |
 |---|---|---|---|---|---|
-| Patch, board 40 × 40 mm | 2,378 | 0.5 / 44 s | 2.440 / 2.436 GHz | 0.07 | 53.9 / 54.1 % |
-| Patch, board 60 × 60 mm | 2,129 | 0.5 / 69 s | 2.475 / 2.470 GHz | 0.06 | 47.1 / 48.4 % |
-| Patch, substrate 40 × 40 mm on a ground of 60 × 60 mm | 2,561 | 0.6 / 92 s | 2.475 / 2.470 GHz | 0.08 | 48.3 / 49.7 % |
-| Inverted-F antenna 1 mm from the edge of 30 × 45 mm | 1,111 | 0.3 / 38 s | 2.380 / 2.390 GHz | 0.09 | 89.0 / 89.4 % |
+| Patch, board 40 × 40 mm | 2,383 | 0.5 / 46 s | 2.439 / 2.432 / 2.435 GHz | 0.07 | 54.0 / 52.4 / 52.4 % |
+| Patch, board 60 × 60 mm | 2,129 | 0.6 / 45 s | 2.473 / 2.466 / 2.469 GHz | 0.06 | 47.1 / 46.8 / 47.0 % |
+| Patch, substrate 40 × 40 mm on a ground of 60 × 60 mm | 2,566 | 0.6 / 54 s | 2.475 / 2.467 / 2.470 GHz | 0.07 | 48.4 / 47.8 / 48.2 % |
+| Inverted-F antenna 1 mm from the edge of 30 × 45 mm | 1,116 | 0.3 / 22 s | 2.439 / 2.454 / 2.450 GHz | 0.08 | 89.3 / 90.3 / 90.3 % |
 
-With an infinite board the resonance of the first patch comes out at 2.478 GHz. The far field of
-all four antennas, E_θ and E_φ, lies within 2 % of its peak from that of the FEM in every direction, also below the board and
-along it. The conductor loss of microstrip lines, strip and ground together, is 3 to 12 % above the exact static solution
-(four lines on substrates of 0.25 to 1.6 mm).
+With an infinite board the resonance of the first patch comes out at 2.476 GHz. The far field of all four antennas, E_θ
+and E_φ, lies within 2 % of its peak from that of the FEM in every direction, also below the board and along it. The
+conductor loss of microstrip lines, strip and ground together, is 3 to 12 % above the exact static solution (four lines
+on substrates of 0.25 to 1.6 mm).
 
-### Infinite model
+### Filters and a thin patch, with both models
 
-The benchmark is three layouts from the Hertzon examples. The reference is Hertzon's adaptive 3D FEM with
-the same materials, with the finest reference that fits in memory for the hairpin. Full sweep with 201 points, run
-with `python examples/run_examples.py both` on a 4-core cloud VM (CPU only):
+Three layouts from Hertzon with one dielectric layer. The infinite `Model` and the `BoardModel`, which ends at the edge
+of the board like the 3D FEM, are compared with Hertzon's adaptive 3D FEM (materials and layout are the same). Sweeps
+with 201 points on four cores of a cloud computer, run with `python examples/run_examples.py both all`. The band is
+taken 3 dB below its maximum; in brackets the deviation of its lower and upper edge from the FEM, then the insertion
+loss:
 
-| Layout | Mesh | Unknowns | Full solves | Time | Result | FEM |
-|---|---|---|---|---|---|---|
-| Patch, 0.25 mm FR4 | fast | 2,771 | 10 | 7 s | resonance 2.548 GHz | 2.548 GHz, 95 s |
-| Edge-coupled filter, 0.508 mm | fast | 2,647 | 9 | 6 s | 3-dB band −0.6 % / −0.5 % | 421 s |
-| Edge-coupled filter | accurate | 5,796 | 9 | 25 s | −0.6 % / −0.2 % | |
-| Hairpin filter, 0.508 mm | fast | 2,869 | 6 | 6 s | −0.4 % / −2.3 % | 458 s |
-| Hairpin filter | accurate | 7,876 | 6 | 37 s | −0.4 % / −1.6 % | |
+| Layout | Model | Mesh | Unknowns | Time | Result |
+|---|---|---|---|---|---|
+| Patch, 0.25 mm FR4 | `Model` | fast | 2,771 | 7 s | 2.548 GHz |
+|  | `BoardModel` | fast | 3,389 | 3 s | 2.548 GHz |
+| Edge-coupled filter, 0.508 mm | `Model` | fast | 2,517 | 6 s | 4.773–5.106 GHz (−0.2 % / −0.7 %), 1.86 dB |
+|  | `Model` | accurate | 5,767 | 21 s | 4.771–5.118 GHz (−0.3 % / −0.5 %), 1.79 dB |
+|  | `BoardModel` | fast | 3,240 | 6 s | 4.788–5.140 GHz (+0.1 % / −0.1 %), 1.84 dB |
+|  | `BoardModel` | accurate | 5,236 | 16 s | 4.782–5.132 GHz (0.0 % / −0.2 %), 1.81 dB |
+| Hairpin filter, 0.508 mm | `Model` | fast | 2,869 | 6 s | 2.362–2.616 GHz (−0.5 % / −2.3 %), 1.43 dB |
+|  | `Model` | accurate | 7,876 | 38 s | 2.361–2.635 GHz (−0.6 % / −1.5 %), 1.38 dB |
+|  | `BoardModel` | fast | 2,683 | 1 s | 2.351–2.632 GHz (−1.0 % / −1.7 %), 1.30 dB |
+|  | `BoardModel` | accurate | 3,397 | 1 s | 2.356–2.637 GHz (−0.8 % / −1.4 %), 1.28 dB |
 
-The MoM itself has converged here. A global refinement up to 20,000 unknowns moves the band edges by less than
-0.2 % from the `accurate` result. The remaining difference on the hairpin's upper edge is still open, because
-the FEM reference had not fully converged either and kept moving towards the MoM as its mesh was refined.
-Missing ground loss explains about 0.2 dB less insertion loss on the edge-coupled filter.
+The 3D FEM gives 2.548 GHz for the patch (111 s), 4.783–5.144 GHz and 1.82 dB for the edge-coupled filter (435 s). For
+the hairpin filter it gives 2.394–2.700 GHz and 1.14 dB (392 s), and 2.375–2.676 GHz on the finest mesh that fits into
+15 GB, the reference of the table.
+
+The board with its edge is the closer model here and no slower: clearly for the edge-coupled filter, where the largest
+difference of |S21| from the FEM is 0.04 instead of 0.23, and slightly for the hairpin filter. The MoM itself has
+converged here: a global refinement of the infinite model up to 20,000 unknowns moves the band edges by less than 0.2 %
+from the `accurate` result. The remaining difference on the hairpin filter is still open. Its FEM reference has not
+fully converged either and keeps moving towards the MoM as its mesh is refined.
 
 **Two metal layers.** Two cases on a 2 × 0.508 mm stack (ε_r 3.66), compared with adaptive FEM converged to
 ΔS < 0.005 (about 50,000–70,000 tetrahedra):
@@ -307,7 +319,7 @@ Boards of finite size (`BoardModel`):
 
 - One substrate layer with metal on its two faces. The substrate must be thin compared with the wavelength.
 - Ports are lumped, without a feed line that is taken out of the result. Vias are ideal conductors.
-- S11 of the antennas above is within 0.09 of the FEM over the whole band, resonances within 0.5 %. `mesh_level="accurate"`
+- S11 of the antennas above is within 0.09 of the fine FEM over the whole band, resonances within 0.5 %. `mesh_level="accurate"`
   changes S11 by about 0.02. Without loss, the radiated power is within 1 % of the accepted power.
 - The matrix is solved in single precision: below about 10 MHz the S-parameters are off by up to 1 %.
 - Memory grows with N²: 5,000 unknowns need 0.9 GB.
