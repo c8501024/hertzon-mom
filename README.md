@@ -183,6 +183,10 @@ in the substrate or in the air. The matrix is filled at three frequencies in one
 and one factorisation in single precision serves the whole band as preconditioner of a reduced basis. A band is about
 0.8 GHz wide on a board of 40 mm and 0.5 GHz on one of 100 mm; wider sweeps are split.
 
+On a board much thinner than the triangles (less than 1/330 of the wavelength in the substrate, 0.2 mm at 2.4 GHz) the two
+faces share one mesh. Their currents nearly cancel, and with different triangles on the two faces the rest that is left over
+would store more energy than the board: a patch on 0.1 mm came out 1.6 % too low in frequency before version 0.2.2.
+
 **Power balance.** `r.balance` has the parts of the offered power that are radiated, lost in copper, lost in the
 substrate, reflected and passed to other ports. The radiated power comes from the far field of all currents including the
 polarisation of the board, the copper loss from the currents with their growth towards the metal edges.

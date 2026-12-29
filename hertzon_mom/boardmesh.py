@@ -258,6 +258,8 @@ class Layout:
                                                  # wavelength; growth; largest and at the outer edge (wavelength in air)
     STRIP = 0.02                                 # width of the rows at the edges over the distance to the next metal, at most
     ROWS = 1, 10, 50                             # distances of the lines along the edges over that width
+    THIN = 330, 1.2                              # layers between metal thinner than this part of the wavelength: one mesh
+                                                 # for both sheets, with triangles larger by this factor
     CROSS = 0.5, 0.5                             # where lines cross slots: over the distance between the sheets; growth
     SLOT = 8, 20                                 # slots: narrower and longer than the wavelength over these numbers
     VIA = 0.8, 2.5                               # growth of the triangles around vias; radius from line to line
@@ -304,7 +306,24 @@ class Layout:
             for i in full[1:]:
                 covered = covered.intersection(metal[i])
             self.bare = self.board.difference(covered)
-        self.sheets = {i: self.sheet(i) for i in reversed(used) if not metal[i].is_empty}
+        groups = [[i] for i in full[:1]]         # sheets close to each other
+        for i, j in zip(full[:-1], full[1:]):
+            if z[j] - z[i] < self.q * self.lam / self.THIN[0]:
+                groups[-1].append(j)
+            else:
+                groups.append([j])
+        self.sheets = {i: p for g in reversed(groups) for i, p in (self.together(g[::-1]) if len(g) > 1 else
+                                                                 {g[0]: self.sheet(g[0])}).items()}
+        # images of a charge that are integrated exactly although there are many: up to 0.3 triangles away
+        self.far = 0.3 * self.q * self.lam / self.TOP[1] if len(groups) < len(full) else 0.0
+
+    @property
+    def top(self):
+        return self.sheets.get(self.N)
+
+    @property
+    def bottom(self):
+        return self.sheets.get(0)
 
     def barrels(self, vias):
         """Vias: polygons that are metal on every interface with metal which they reach, walls in between."""
@@ -454,6 +473,32 @@ class Layout:
 
     def sheet(self, k):
         """Part with the metal on interface k."""
+        lines, size, edges, around = self.plan(k)
+        v, t = triangulate(self.metal[k], lines, size, around, self.N > 1)
+        return Part(v, t, cuts=self.cuts[k], rows=edges)
+
+    def together(self, group):
+        """{interface: Part} for sheets that are much closer to each other than their triangles are long, from one mesh: the
+        same triangles wherever they have metal. The currents of the two sheets nearly cancel. Different triangles leave a
+        rest that stores more energy than the field between them: the resonance of a patch would come out percents too low."""
+        plans = [self.plan(k, group) for k in group]
+        sizes = []
+        for k, (_, size, _, _) in zip(group, plans):
+            m = self.metal[k]
+            shapely.prepare(m)
+            sizes.append(size if self.hot[k].is_empty else
+                         lambda p, m=m, size=size: size(p) + shapely.distance(m, shapely.points(p)))
+        near = least(*sizes)
+        v, t = triangulate(unary_union([self.metal[k] for k in group]),
+                           [r for k in group for r in rings(self.metal[k])] + [x for p in plans for x in p[0]],
+                           lambda p: self.THIN[1] * near(p), [x for p in plans for x in p[3]], self.N > 1)
+        c = v[t].mean(1)
+        return {k: Part(v, t[shapely.contains_xy(self.metal[k], *c.T)], cuts=self.cuts[k], rows=p[2])
+                for k, p in zip(group, plans)}
+
+    def plan(self, k, group=()):
+        """For the mesh of the metal on interface k: lines, function with the size of the triangles, rows along the edges (see
+        Part.sharpen), lines around vias. group: interfaces that share the mesh, they have lines along their edges already."""
         m, h, lam, q, d1 = self.metal[k], self.gap[k], self.lams[k], self.q, self.strip[k]
         size = [grow(s * q, x, 0.5, 1.0) for x, s in self.near[k]]
         sheet = m if self.N == 1 else unary_union(self.wide(k, m))
@@ -489,7 +534,7 @@ class Layout:
                 hot = self.metal[j]
             top = grown(grown(hot, h / 8), -h / 8)
             top = grown(grown(top, -h / 8), h / 8).union(hot.difference(grown(top, h / 8)))
-            new = [r for d in (0, 0.625 * h, -0.375 * h) for r in rings(grown(top, d).intersection(inner))]
+            new = [r for d in ((0, 0.625 * h) if j in group else (0, 0.625 * h, -0.375 * h)) for r in rings(grown(top, d).intersection(inner))]
             if done is not None and new:         # no slivers between the lines of both
                 new = [x for r in new for x in _parts(LineString(r.coords).difference(done))]
             lines += new
@@ -503,8 +548,7 @@ class Layout:
             around += self.webs(k, inner, lines + self.rects[k], largest)
         if not size or self.hot[k].is_empty and len(size) == len(self.near[k]):
             size.append(lambda p: np.full(len(p), largest))
-        v, t = triangulate(m, lines + self.rects[k], least(*size), around, self.N > 1)
-        return Part(v, t, cuts=self.cuts[k], rows=edges)
+        return lines + self.rects[k], least(*size), edges, around
 
     def webs(self, k, inner, lines, largest):
         """Lines around the vias on interface k that let the triangles grow quickly with the distance from them: polygons with

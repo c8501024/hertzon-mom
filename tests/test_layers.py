@@ -6,7 +6,7 @@ from shapely.geometry import box
 
 from hertzon_mom import BoardModel, sweep
 from hertzon_mom.board import far_fields
-from test_board import inverted_f, line
+from test_board import inverted_f, line, patch
 
 MM = 1e-3
 
@@ -78,6 +78,20 @@ def test_one_layer_described_as_several(how):
     assert abs(more.s - one.s).max() < 0.01
     for name in ('radiated', 'copper', 'substrate'):
         assert abs(more.balance[name] - one.balance[name]).max() < 0.01
+
+
+def test_patch_over_a_thin_layer_on_a_core():
+    """Ground and patch 0.1 mm apart on a core of 1 mm: the core below the ground hardly matters, and the triangles of the two
+    sheets are the same (see test_board.test_patch_on_a_board_much_thinner_than_its_triangles)."""
+    f = np.linspace(2.45e9, 2.53e9, 33)
+    geo = stacked(patch(50e-3, 0.1e-3, 0.19e-3, 0.1e-3), 4.4, 0.005, (1,), below=[(1e-3, 4.4)])
+    m = BoardModel(geo, sigma=5.8e7, fmax=2.6e9)
+    upper, lower = ({complex(*c) for c in np.round(m.layout.sheets[i].c * 1e9)} for i in (2, 1))
+    assert upper < lower
+    s = abs(m.sweep(f, power=False).s[:, 0, 0])
+    k = np.argmin(s[1:-1]) + 1
+    a, b, _ = np.polyfit(f[k - 1:k + 2] / 2.4912e9, s[k - 1:k + 2], 2)
+    assert -b / 2 / a == pytest.approx(1, abs=0.003)
 
 
 def test_a_thin_cover_lowers_the_resonance():

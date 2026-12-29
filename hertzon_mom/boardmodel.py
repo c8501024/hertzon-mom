@@ -108,7 +108,7 @@ class BoardModel:
                 if need > 0.9 * _free_memory():
                     raise MemoryError('%d unknowns need %.1f GB of memory' % (M, need * 1e-9))
                 board = Board(self.geo['h'], self.geo['er'], o.sheets, ring, (lo, (lo + hi) / 2, hi), o.walls, o.vias,
-                              self.gaps, self.copper, o.bare)
+                              self.gaps, self.copper, o.bare, o.far)
                 out.s[k] = board.sweep(f[k], z0[inside], tol or (1e-6 if power else 2e-4))[:, self.order][:, :, self.order]
                 if power:
                     for name, x in board.balance().items():

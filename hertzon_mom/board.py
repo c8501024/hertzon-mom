@@ -243,9 +243,10 @@ class Board:
     walls: vertical walls between the sheets with one current each (Wall), the first `vias` of them sides of vias, the
     others ports with 1 A. gaps: further ports, each a voltage of 1 V across a gap in the metal of one sheet, as (part, its
     triangles, direction, length). copper: conductivity and thickness of the metal, None: ideal. bare: region of the board
-    that is not covered with metal everywhere, for the radiated power (between two sheets the horizontal field is small)."""
+    that is not covered with metal everywhere, for the radiated power (between two sheets the horizontal field is small). far: images of a charge up to this
+    distance are integrated exactly (Layout.far)."""
 
-    def __init__(self, h, er, sheets, ring, fs, walls=(), vias=0, gaps=(), copper=None, bare=None):
+    def __init__(self, h, er, sheets, ring, fs, walls=(), vias=0, gaps=(), copper=None, bare=None, far=0.0):
         self.fs = fs = np.asarray(fs, float)
         self.layers = layers = Layers(h, er)
         self.sheets = sheets = {i: sheets[i] for i in sorted(sheets, reverse=True)}
@@ -257,7 +258,7 @@ class Board:
         self.rings = np.zeros((0, layers.N)) if self.ring is None else profile[None]
         self.spans = sorted({(w.lo, w.hi) for w in walls})
         v = np.concatenate([p.v for p in (*self.metal, ring) if p])
-        self.K = Kernels(layers, fs, self.rings, self.spans, np.linalg.norm(np.ptp(v, 0)) * 1.02)
+        self.K = Kernels(layers, fs, self.rings, self.spans, np.linalg.norm(np.ptp(v, 0)) * 1.02, far=far)
         ring, at = self.ring, 0
         for p in (*self.metal, ring):
             if p:

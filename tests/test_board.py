@@ -12,15 +12,14 @@ from hertzon_mom.boardmesh import coarse, triangulate
 MM = 1e-3
 
 
-def patch(size):
-    """Inset-fed patch on 1.6 mm FR4, board of size x size with ground on all of it."""
-    W, L, WF, INS, GAP = 37.3e-3, 28.5e-3, 3e-3, 8e-3, 1e-3
+def patch(size, h=1.6e-3, WF=3e-3, GAP=1e-3):
+    """Inset-fed patch on FR4, board of size x size with ground on all of it."""
+    W, L, INS = 37.3e-3, 28.5e-3, 8e-3
     F = (size - L) / 2
     m = unary_union([box(-W / 2, F, W / 2, F + L).difference(box(-WF / 2 - GAP, F, WF / 2 + GAP, F + INS)),
                      box(-WF / 2, 0, WF / 2, F + INS)])
     board = box(-size / 2, 0, size / 2, size)
-    return dict(h=1.6e-3, board=board, polys=[m], ground=[board],
-                ports=[dict(name='1', ref=[0, 0], axis='Y', width=WF)])
+    return dict(h=h, board=board, polys=[m], ground=[board], ports=[dict(name='1', ref=[0, 0], axis='Y', width=WF)])
 
 
 def inverted_f():
@@ -51,6 +50,20 @@ def line(length=40e-3, width=3e-3, h=1.6e-3, edge=0.0):
 def test_antenna_on_a_small_board_agrees_with_fem(geo, f, fem):
     r = BoardModel(geo, 4.4, 0.02).sweep(np.array(f) * 1e9, power=False)
     assert abs(r.s[:, 0, 0] - fem).max() < 0.085
+
+
+@pytest.mark.parametrize('h, f0', [(0.1e-3, 2.4912e9), (0.05e-3, 2.4749e9)], ids=['0.1 mm', '0.05 mm'])
+def test_patch_on_a_board_much_thinner_than_its_triangles(h, f0):
+    """The resonance lies where ever finer meshes put it. The triangles are 6 mm long: with meshes of their own on the two
+    faces it came out 1.6 % too low on 0.1 mm and anywhere on 0.05 mm."""
+    f = np.linspace(2.44e9, 2.54e9, 41)
+    m = BoardModel(patch(50e-3, h, 1.9 * h, h), 4.4, 0.005, sigma=5.8e7, fmax=2.6e9)
+    top, bottom = ({complex(*c) for c in np.round(p.c * 1e9)} for p in (m.layout.top, m.layout.bottom))
+    assert top < bottom                          # the same triangles below the patch
+    s = abs(m.sweep(f, power=False).s[:, 0, 0])
+    k = np.argmin(s[1:-1]) + 1
+    a, b, _ = np.polyfit(f[k - 1:k + 2] / f0, s[k - 1:k + 2], 2)
+    assert -b / 2 / a == pytest.approx(1, abs=0.002)
 
 
 def test_power_without_loss_is_radiated_or_reflected():

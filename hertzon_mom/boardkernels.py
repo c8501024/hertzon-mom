@@ -154,18 +154,18 @@ def spectra(layers, keys, kr, w, rings, walls):
     return np.stack([one(k) for k in keys], 1)
 
 
-def images(layers, keys, w, rings, reach):
+def images(layers, keys, w, rings, reach, far=0.0):
     """What the kernels are close to the source: {name: {height d: c (frequencies)}}, the sum of c / sqrt(rho^2 + d^2).
-    reach: thickness of the board, which sets how far the images go. The kernels left out are smooth there."""
+    reach: thickness of the board, which sets how far the images go, far: how far at least between sheets. The kernels left out are smooth there."""
     N, jw = layers.N, 1j * np.asarray(w)
-    phi = [layers.static(s, 3.01 * reach) for s in range(N + 1)]
+    phi = [layers.static(s, max(3.01 * reach, far)) for s in range(N + 1)]
     out = {}
 
-    def add(key, terms, factor, far):            # terms: (factor, interface, interface)
+    def add(key, terms, factor, most):           # terms: (factor, interface, interface)
         x = {}
         for f, o, s in terms:
             for d, c in phi[s][o].items():
-                if d < far * reach:
+                if d < most:
                     x[d] = x.get(d, 0) + f * c
         x = {d: c * factor for d, c in x.items() if d == 0 or abs(c) > 1e-3}
         out[key] = {0.0: 0 * factor, **x}
@@ -177,12 +177,12 @@ def images(layers, keys, w, rings, reach):
                 d = layers.z[q] - layers.z[p]
                 out[key] = {0.0: 0 * jw, d: -jw * MU0 / 2}
             else:
-                add(key, [(1, p, q)], -1 / (jw * EPS0), 3.01)
+                add(key, [(1, p, q)], -1 / (jw * EPS0), max(3.01 * reach, far))
         elif kind == 'z' and p <= N:
-            add(key, [t for i, x in enumerate(rings[q]) for t in ((x, i + 1, p), (-x, i, p))], 1 / (jw * EPS0), 2.01)
+            add(key, [t for i, x in enumerate(rings[q]) for t in ((x, i + 1, p), (-x, i, p))], 1 / (jw * EPS0), 2.01 * reach)
         elif kind == 'y':
             add(key, [(s * t * x * u, i + k, j + l) for i, x in enumerate(rings[p]) for j, u in enumerate(rings[q])
-                      for k, s in ((0, 1), (1, -1)) for l, t in ((0, 1), (1, -1))], -1 / (jw * EPS0), 2.01)
+                      for k, s in ((0, 1), (1, -1)) for l, t in ((0, 1), (1, -1))], -1 / (jw * EPS0), 2.01 * reach)
     return out
 
 
@@ -242,13 +242,14 @@ class Kernels:
     Parts c / sqrt(rho^2 + z^2), the charge itself and its next images in the faces of the layers, are integrated exactly
     for close pairs; a second table without them serves these."""
 
-    def __init__(self, layers, fs, rings, walls, rmax, fine=None):
+    def __init__(self, layers, fs, rings, walls, rmax, fine=None, far=0.0):
         fine = fine or (25 if layers.N == 1 else 12)
+        self.far = far
         self.keys = names(layers.N, len(rings), len(walls))
         self.at = {k: i for i, k in enumerate(self.keys)}
         w = 2 * np.pi * np.asarray(fs)
         self.images = {k: {d: c * fs / (2 * np.pi) for d, c in x.items()}
-                       for k, x in images(layers, self.keys, w, rings, layers.z[-1]).items()}
+                       for k, x in images(layers, self.keys, w, rings, layers.z[-1], far).items()}
         c = np.zeros((len(fs), len(self.keys)), complex)
         for k, x in self.images.items():
             c[:, self.at[k]] = x[0.0] / fs * 2 * np.pi
@@ -273,8 +274,12 @@ class Kernels:
                 full[1:-1, i // 2, 2, i % 2, :2 * NF] = (y[2:] - 2 * y[1:-1] + y[:-2]) / du ** 2
                 terms += [(z, i, np.concatenate([v.real, v.imag])) for z, v in self.images.get(x, {}).items() if abs(v).any()]
         rest = full[:n].copy()
-        heights = sorted({z for z, _, _ in terms})
-        heights = heights[:IMAGES + (heights[:1] == [0])]
+        size = {}
+        for z, i, v in terms:
+            size[z] = max(size.get(z, 0), abs(v).max() / max(abs(c).max() for _, j, c in terms if j == i))
+        heights = sorted(size)
+        first = IMAGES + (heights[:1] == [0])
+        heights = heights[:first] + [z for z in heights[first:] if z < self.far and size[z] > 0.01]
         cs = np.zeros((len(heights), k, 2, 8), np.float32)
         for z, i, v in terms:
             if z not in heights:
