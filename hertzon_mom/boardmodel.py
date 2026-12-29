@@ -98,7 +98,7 @@ class BoardModel:
                 if M * M * 32.0 > 0.9 * _free_memory():
                     raise MemoryError('%d unknowns need %.1f GB of memory' % (M, M * M * 32e-9))
                 board = Board(o.top, o.bottom, ring, self.er, self.layout.h, (lo, (lo + hi) / 2, hi), walls=o.walls,
-                              gaps=self.gaps, copper=self.copper, bare=o.bare)
+                              gaps=self.gaps, copper=self.copper, bare=o.bare, images=o.images)
                 out.s[k] = board.sweep(f[k], z0[inside], tol or (1e-6 if power else 2e-4))[:, self.order][:, :, self.order]
                 if power:
                     for name, x in board.balance().items():

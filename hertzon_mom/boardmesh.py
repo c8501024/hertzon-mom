@@ -224,6 +224,8 @@ class Layout:
                                                  # wavelength; growth; largest and at the outer edge (wavelength in air)
     STRIP = 0.02                                 # width of the rows at the edges over the thickness of the board, at most
     ROWS = 1, 10, 50                             # distances of the lines along the edges over that width
+    THIN = 330, 1.2                              # boards thinner than this part of the wavelength: one mesh for both faces,
+                                                 # with triangles larger by this factor
 
     def __init__(self, geo, er, fmax, level='fast'):
         self.h = h = float(geo['h'])
@@ -253,8 +255,15 @@ class Layout:
         self.cold = unary_union([z for z in plates if any(z.distance(c) < 1e-6 for c in cold)])
         self.hot = metal[0].difference(self.cold) if metal[0].difference(self.cold).area > 0 else metal[0]
         self.bare = self.board.difference(metal[0].intersection(metal[1]))
-        self.top = self.sheet(0)
-        self.bottom = None if metal[1].is_empty else self.sheet(1)
+        self.images = 1                          # of a charge in the faces of the board, integrated exactly (board.Kernels)
+        if h < self.q * lam / self.THIN[0] and not metal[1].is_empty:
+            self.top, self.bottom = self.both()
+            # each image is e^2 times the one before: those down to 1 % of the charge, or up to 0.3 triangles away
+            e = np.clip((er - 1) / (er + 1), 0.1, 0.99)
+            self.images = int(np.ceil(min(np.log(0.01) / np.log(e), 0.3 * self.q * lam / self.TOP[1] / h) / 2))
+        else:
+            self.top = self.sheet(0)
+            self.bottom = None if metal[1].is_empty else self.sheet(1)
 
     def wall_port(self, p, metal):
         """A port from the ground up to the metal on top, at the end or across a line."""
@@ -304,6 +313,27 @@ class Layout:
         return [r for d in widths for r in rings(grown(grown(m, -2 * d), d))]
 
     def sheet(self, k):
+        lines, size, rows = self.plan(k)
+        v, t = triangulate(self.metal[k], lines, size, [Polygon(a).exterior for a in self.vias])
+        return Part(v, t, cuts=self.cuts[k], rows=[(self.metal[k], rows)])
+
+    def both(self):
+        """Top and bottom from one mesh, with the same triangles where both have metal. On a board much thinner than its
+        triangles the currents of the two faces nearly cancel. Different triangles leave a rest that stores more energy than
+        the field in the board: the resonance of a patch would come out percents too low."""
+        (l0, s0, r0), (l1, s1, r1) = self.plan(0), self.plan(1, True)
+        top = self.metal[0]
+        shapely.prepare(top)
+        size = lambda p: self.THIN[1] * np.minimum(s0(p) + shapely.distance(top, shapely.points(p)), s1(p))
+        v, t = triangulate(unary_union(self.metal), [r for m in self.metal for r in rings(m)] + l0 + l1, size,
+                           [Polygon(a).exterior for a in self.vias])
+        c = v[t].mean(1)
+        return [Part(v, t[shapely.contains_xy(m, *c.T)], cuts=self.cuts[k], rows=[(m, r)])
+                for k, (m, r) in enumerate(zip(self.metal, (r0, r1)))]
+
+    def plan(self, k, shared=False):
+        """Lines and sizes of the mesh of one sheet and the width of its rows along the edges. shared: for the ground in one
+        mesh with the metal on top, which has lines along its edges already."""
         m, h, lam, q, d1 = self.metal[k], self.h, self.lam, self.q, self.strip
         widths = [r * d1 for r in self.ROWS]
         size = [grow(x[1 + k] * q, x[0], 0.5, 1.0) for x in self.near]
@@ -318,11 +348,10 @@ class Layout:
             top = grown(grown(self.metal[0], h / 8), -h / 8)
             top = grown(grown(top, -h / 8), h / 8).union(self.metal[0].difference(grown(top, h / 8)))
             lines = rings(inner)
-            for d in (0, 0.625 * h, -0.375 * h):
+            for d in (0, 0.625 * h) if shared else (0, 0.625 * h, -0.375 * h):
                 lines += rings(grown(top, d).intersection(inner))
             size += [grow(q * lam / self.GROUND[0], unary_union(rings(self.hot)), self.GROUND[2], q * lam / self.GROUND[1])]
-        v, t = triangulate(m, lines + self.rects[k], least(*size), [Polygon(a).exterior for a in self.vias])
-        return Part(v, t, cuts=self.cuts[k], rows=[(m, rows)])
+        return lines + self.rects[k], least(*size), rows
 
     def ring(self, lo, hi):
         """The ring for the frequencies from lo to hi."""

@@ -328,9 +328,9 @@ class Kernels:
     """The kernels of a board times the frequency, as tables for boardfill.
 
     Parts c / sqrt(rho^2 + z^2), the charge itself and its next images in the faces of the slab, are integrated exactly
-    for close pairs; a second table without them serves these."""
+    for close pairs; a second table without them serves these. images: number of images for metal in one plane."""
 
-    def __init__(self, fs, er, h, rmax):
+    def __init__(self, fs, er, h, rmax, images=1):
         T, c = tables(fs, er, h, rmax)
         self.du = du = rmax / (T.shape[2] - 1)
         self.T, self.c = T, c = T * fs[:, None, None], c * fs[:, None]
@@ -342,8 +342,10 @@ class Kernels:
         self.y = y, y1, y2
         e = (er - 1) / (er + 1)                  # image of a charge in the face of the slab
         a, b, d = c[:, AT['att']], c[:, AT['btt']] * (1 + e), c[:, AT['btt']] * e * (1 + e)
-        self.images = dict(att=[(0, a)], atb=[(h, a)], btt=[(0, c[:, AT['btt']]), (2 * h, d)],
-                           btb=[(h, b), (3 * h, e * d)], zm=[(0, c[:, AT['zm']]), (h, b), (2 * h, -d)],
+        self.images = dict(att=[(0, a)], atb=[(h, a)],
+                           btt=[(0, c[:, AT['btt']])] + [(2 * n * h, d * e ** (2 * n - 2)) for n in range(1, images + 1)],
+                           btb=[(2 * n * h + h, b * e ** (2 * n)) for n in range(images + 1)],
+                           zm=[(0, c[:, AT['zm']]), (h, b), (2 * h, -d)],
                            zz=[(0, c[:, AT['zz']]), (h, -2 * b), (2 * h, 2 * d)])
 
     def table(self, names, reach):
@@ -394,15 +396,16 @@ class Board:
     vias, and from number ``walls`` on the ports, 1 A up from the ground to top. gaps: further ports, each a voltage of
     1 V across a gap in the metal of one face, as (part, its triangles, direction, length).
     copper: conductivity and thickness of the metal, None: ideal. bare: region of the board where not both
-    faces have metal, for the radiated power (between two sheets the horizontal field is small)."""
+    faces have metal, for the radiated power (between two sheets the horizontal field is small). images: how many images
+    of a charge in the faces of the slab are integrated exactly between metal, per sheet (Layout.images)."""
 
-    def __init__(self, top, bottom, ring, er, h, fs, walls=0, gaps=(), copper=None, bare=None):
+    def __init__(self, top, bottom, ring, er, h, fs, walls=0, gaps=(), copper=None, bare=None, images=1):
         v = np.concatenate([p.v for p in (top, bottom, ring) if p])
         self.fs = fs = np.asarray(fs, float)
         self.er, self.h, self.ring, self.sheets, self.bare, self.walls = er, h, ring, (top, bottom), bare, walls
         self.metal = [p for p in self.sheets if p]
         self.lossy, self.facing, ns = bool(copper), [], len(top.cuts)
-        self.K = K = Kernels(fs, er, h, np.linalg.norm(np.ptp(v, 0)) * 1.02)
+        self.K = K = Kernels(fs, er, h, np.linalg.norm(np.ptp(v, 0)) * 1.02, images)
         at = 0
         for p in (*self.metal, ring):
             if p:
