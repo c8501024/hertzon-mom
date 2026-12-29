@@ -18,9 +18,10 @@ There are two solvers:
 | Good for | large arrays and feed networks, E and H fields in the layers | small antennas, antennas at the board edge, slotted grounds, patches fed through a slot, filters |
 | Ports | feed line with its own impedance | lumped, from the ground to the line or across a gap |
 
-![Hairpin filter, MoM against 3D FEM](docs/img/hairpin_accurate.png)
+![Edge-coupled filter, both models against 3D FEM](docs/img/edge_filter.png)
 
-*A filter with the infinite model.*
+*A filter for 5 GHz with both models. The sweep has 201 frequencies on four cores; the time of the 3D FEM is that of the
+whole analysis.*
 
 ![Patch and inverted-F antenna on small boards, MoM against 3D FEM](docs/img/finite_board.png)
 
