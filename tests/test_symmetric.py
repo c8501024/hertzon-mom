@@ -58,12 +58,13 @@ def test_matrix_without_pivots_falls_back_to_lu():
     assert np.linalg.norm(A @ X - b) < 1e-8 * np.linalg.norm(b)
 
 
-def test_finer_interpolation_keeps_the_full_solutions():
-    m = _two_layer_model(); f = np.linspace(1e9, 6e9, 5)
+def test_series_gets_the_terms_it_needs():
+    m = _two_layer_model(); f = np.linspace(1e9, 6e9, 5); ref = [m.solve(x)[0] for x in f]
+    off = lambda S: max(abs(a - b).max() for a, b in zip(S, ref))
     _, S, snaps, tm, _ = rb_sweep(m, 1e9, 6e9, freqs=f, z0=None)
-    assert len(tm['interp_check']) > 1                   # the band needed more nodes than the first guess
-    assert tm['n_lu'] == len(snaps) and len(snaps) < 15
-    assert max(abs(S[i] - m.solve(x)[0]).max() for i, x in enumerate(f)) < 2e-3
+    assert tm['n_lu'] == len(snaps) == 1 and off(S) < 3e-4
+    few = rb_sweep(m, 1e9, 6e9, nnodes=3, freqs=f, z0=None)      # a fixed number is not checked
+    assert few[3]['interp_check'][-1][0] == 3 and off(few[1]) > 1e-3 > tm['interp_check'][-1][1]
 
 
 def test_short_circuit_at_low_frequency():

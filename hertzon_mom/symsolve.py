@@ -61,11 +61,12 @@ def _factor(A, base, ld, i0, n):
 
 
 class SymFactor:
-    """Factor of the symmetric matrix W (complex, any precision); solve(b) returns complex128."""
+    """Factor of the symmetric matrix W (complex, any precision); solve(b) returns complex128. overwrite: the memory of
+    W, a complex64 matrix, may be used for the factor."""
 
-    def __init__(self, W):
+    def __init__(self, W, overwrite=False):
         # W is symmetric: its transpose, column-major in memory, is the same matrix
-        L = W.astype(np.complex64).T if W.flags.c_contiguous else np.asfortranarray(W, np.complex64)
+        L = W.astype(np.complex64, copy=not overwrite).T if W.flags.c_contiguous else np.asfortranarray(W, np.complex64)
         with np.errstate(all='ignore'):
             _factor(L, L.ctypes.data, len(L), 0, len(L))
         self.L = L

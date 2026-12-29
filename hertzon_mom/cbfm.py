@@ -540,12 +540,60 @@ class Rational:
         return w / D, abs(D)
 
 
+def _lag(x, nodes):
+    c = np.ones(len(nodes))
+    for i in range(len(nodes)):
+        for j in range(len(nodes)):
+            if i != j: c[i] *= (x - nodes[j]) / (nodes[i] - nodes[j])
+    return c
+
+
+class _Reduced:
+    """Galerkin model on the basis Q (N, m) of w Z X = w V, with w Z interpolated from nodes: B[l] = (w Z)_l Q."""
+    def __init__(self, Q, B, V):
+        n = range(len(B))
+        self.A = np.array([Q.conj().T @ B[l] for l in n])                       # (n, m, m)
+        self.Gm = np.array([[B[l].conj().T @ B[k] for k in n] for l in n])      # (n, n, m, m)
+        self.H = np.array([B[l].conj().T @ V for l in n])                       # (n, m, P)
+        self.QV = Q.conj().T @ V; self.vv = np.linalg.norm(V, axis=0) ** 2
+
+    def solve(self, C, om):
+        """Coefficients (ngrid, m, P) at the frequencies om with the interpolation weights C (ngrid, n), and the
+        relative residual of the worst port at each."""
+        Y = np.linalg.solve(np.einsum('gl,lij->gij', C, self.A), om[:, None, None] * self.QV[None])
+        Gr = np.einsum('gl,gk,lkij->gij', C.conj(), C, self.Gm)
+        Hr = np.einsum('gl,lip->gip', C.conj(), self.H)
+        quad = np.einsum('gip,gij,gjp->gp', Y.conj(), Gr, Y).real
+        cross = np.einsum('gip,gip->gp', Y.conj(), Hr).real * om[:, None]
+        res = np.sqrt(np.maximum(quad - 2 * cross + om[:, None] ** 2 * self.vv[None], 0)) / (om[:, None] * np.sqrt(self.vv)[None])
+        return Y, res.max(1)
+
+
+def _reduced_waves(model, grid, Q, Y, z0):
+    """S and line impedances at the frequencies grid from the reduced solutions Q Y[i]."""
+    from .bands import line_waves
+    from .solver import renorm
+    o = np.argsort(grid, kind='stable'); back = np.argsort(o, kind='stable')
+    S, gams, _ = line_waves(model, grid[o], [(x, np.einsum('ik,fkp->fip', M @ Q, Y[o])) for x, M in model.samp])
+    S = S[back]; ZC = np.array([model.port_zc(f, g) for f, g in zip(grid, gams[back])])
+    return (S if z0 is None else np.array([renorm(s, z, z0) for s, z in zip(S, ZC)])), ZC
+
+
 START = 0.02               # agreement of S at which the first step of the sweep has enough solutions
 
 
-def cbfm_sweep(model, fmin, fmax, grid, tol=1e-4, kmax=40, log=None, z0=50.0):
-    """S at the frequencies grid (inside fmin..fmax) from few compressed solutions; same return values as
-    solver.rb_sweep.
+def cbfm_sweep(model, fmin, fmax, grid, tol=1e-4, kmax=40, log=None, z0=50.0, at=()):
+    """S at the frequencies grid (inside fmin..fmax) from few compressed solutions; arguments and return values as in
+    solver.rb_sweep."""
+    grid = np.asarray(grid, float); f, back = np.unique(np.r_[grid, np.asarray(at, float)], return_inverse=True)
+    _, S, snaps, tm, err = _sweep(model, fmin, fmax, f, tol, kmax, log, z0, set(at)); out = back[:len(grid)]
+    tm['zc'] = tm['zc'][out]; X = tm.pop('X')
+    if len(at): tm['X'] = np.array([X[q] for q in np.asarray(at, float)])
+    return grid, S[out], snaps, tm, err[out]
+
+
+def _sweep(model, fmin, fmax, grid, tol, kmax, log, z0, at):
+    """cbfm_sweep for increasing frequencies; the currents at the frequencies at are in timings['X'] by frequency.
 
     First solutions are added where the rational interpolation of the ones before is expected to be worst, until it
     predicts the next one. They then span a reduced basis as in rb_sweep: w Z is interpolated from compressed matrices
@@ -553,7 +601,7 @@ def cbfm_sweep(model, fmin, fmax, grid, tol=1e-4, kmax=40, log=None, z0=50.0):
     projection is much less sensitive to the error of the iterative solutions than the interpolation. The matrices at
     the nodes are built one after the other and kept only when there is plenty of memory."""
     import time
-    from .solver import _Reduced, _free_memory, _lag, _reduced_waves
+    from .solver import _free_memory
     tol = max(tol, 1e-4)                                            # the matrices themselves are good to about 1e-6
     n = len(grid); V = model.excitation(); N, P = V.shape; om = 2 * np.pi * grid
     tm = {'fill': 0.0, 'lu': 0.0, 'proj': 0.0, 'greedy': 0.0, 'waves': 0.0, 'iterations': [], 'refine_res': [], 'interp_check': []}
@@ -622,16 +670,17 @@ def cbfm_sweep(model, fmin, fmax, grid, tol=1e-4, kmax=40, log=None, z0=50.0):
         if rc <= fine: break
         if nnodes >= 17:                                             # too wide for one interpolant: both halves
             ops.clear(); prod.clear(); fm = (fmin + fmax) / 2
-            parts = [cbfm_sweep(model, a, b, g, tol, kmax, log, z0)
+            parts = [_sweep(model, a, b, g, tol, kmax, log, z0, at)
                      for a, b, g in ((fmin, fm, grid[grid <= fm]), (fm, fmax, grid[grid > fm])) if len(g)]
             for q in parts:
                 for k, v in q[3].items():
                     if isinstance(v, (float, list)): tm[k] = tm[k] + v
-            tm.update(zc=np.concatenate([q[3]['zc'] for q in parts]), gpu=False, N=N, method='cbfm', split=True,
+            tm.update(zc=np.concatenate([q[3]['zc'] for q in parts]), X={k: x for q in parts for k, x in q[3]['X'].items()},
+                      gpu=False, N=N, method='cbfm', split=True,
                       n_lu=len(fs) + sum(q[3]['n_lu'] for q in parts))
             return grid, np.concatenate([q[1] for q in parts]), np.concatenate([q[2] for q in parts]), tm, \
                 np.concatenate([q[4] for q in parts])
         nnodes = 2 * nnodes - 1
     t = time.time(); S, tm['zc'] = _reduced_waves(model, grid, Q, Y, z0); tm['waves'] += time.time() - t
-    tm.update(gpu=False, N=N, n_lu=len(fs), method='cbfm')
+    tm.update(gpu=False, N=N, n_lu=len(fs), method='cbfm', X={f: Q @ y for f, y in zip(grid, Y) if f in at})
     return grid, S, np.array(fs), tm, err

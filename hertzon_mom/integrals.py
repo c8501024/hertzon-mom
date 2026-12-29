@@ -267,6 +267,113 @@ def fill_many(P, area, cent, diam, tedge, tsign, elen, Ne, q7, w7, q3, w3, ptr, 
     return Z
 
 
+@nb.njit(cache=True, error_model='numpy')
+def _between(tab, grid, ntab, r2, zero, g):
+    """As _lookup for tables of real numbers (ntab, 2, m): g (2, m)."""
+    lr0, dlr, nlog, rs, dr = grid
+    if r2 > rs * rs and nlog < ntab:
+        x = nlog - 1 + (np.sqrt(r2) - rs) / dr
+    else:
+        x = (0.5 * np.log(r2) - lr0) / dlr if r2 > 0 else -1.0
+    if x <= 0:
+        for d in range(2):
+            for f in range(g.shape[1]): g[d, f] = zero[d, f]
+        return
+    i = min(int(x), ntab - 2); b = x - i; a = 1 - b
+    for d in range(2):
+        for f in range(g.shape[1]): g[d, f] = a * tab[i, d, f] + b * tab[i + 1, d, f]
+
+
+@nb.njit(parallel=True, cache=True, error_model='numpy')
+def fill_series(Z0, Z1, P, area, cent, diam, tedge, slen, q7, w7, q3, w3, ptr, qidx, PAn, PQn, lay, pid, grid, rem, rem0,
+                tot, near_A, near_q, far_fac, order, start):
+    """The sums of fill_many for tables that already hold the wanted combinations of frequencies, in real numbers.
+
+    rem, tot (npair, ntab, 2, m) and rem0 (npair, 2, m): [.., 0, :] vector and [.., 1, :] scalar potential, m numbers:
+    the real and the imaginary part of the first combination, the real parts of the others, their imaginary parts.
+    near_A, near_q (m, 2): factors of the real and imaginary part of the static near integrals PAn, PQn in them.
+    Results: Z0 (Ne, Ne, 2) in double and Z1 (Ne, Ne, m - 2) in single precision; slen: sign times length of the edges."""
+    Ne = Z0.shape[0]; ntab = tot.shape[1]; m = tot.shape[3]
+    for i in nb.prange(Ne):
+        Z0[i] = 0; Z1[i] = 0
+    none = np.zeros((2, m))
+    for col in range(len(start) - 1):
+        for kp in nb.prange(start[col], start[col + 1]):
+            p = order[kp]; g = np.empty((2, m)); M = np.empty((6, m)); PQ = np.empty(m); v = np.empty(m)
+            rp7 = np.empty((7, 2)); rp3 = np.empty((3, 2)); rq = np.empty((7, 2)); u = np.empty((3, 2))
+            cx = cent[p, 0]; cy = cent[p, 1]
+            for d in range(2):                                      # points relative to the centroid of p
+                for k in range(7):
+                    rp7[k, d] = q7[k, 0] * P[p, 0, d] + q7[k, 1] * P[p, 1, d] + q7[k, 2] * P[p, 2, d] - cent[p, d]
+                for k in range(3):
+                    rp3[k, d] = q3[k, 0] * P[p, 0, d] + q3[k, 1] * P[p, 1, d] + q3[k, 2] * P[p, 2, d] - cent[p, d]
+                    u[k, d] = P[p, k, d] - cent[p, d]
+            c = ptr[p]
+            while c < ptr[p + 1] and qidx[c] < p:
+                c += 1
+            for q in range(p, P.shape[0]):
+                pr = pid[lay[p], lay[q]]; near = c < ptr[p + 1] and qidx[c] == q
+                dx = cent[q, 0] - cx; dy = cent[q, 1] - cy; dc = dx * dx + dy * dy; s = far_fac * max(diam[p], diam[q])
+                if not near and dc > s * s:                         # centroid rule: one distance for the whole pair
+                    _between(tot[pr], grid, ntab, dc, none, g)
+                    for i in range(3):
+                        mm = tedge[p, i]
+                        if mm < 0: continue
+                        for j in range(3):
+                            nn = tedge[q, j]
+                            if nn < 0: continue
+                            fac = slen[p, i] * slen[q, j]
+                            ab = -fac * (u[i, 0] * (cent[q, 0] - P[q, j, 0]) + u[i, 1] * (cent[q, 1] - P[q, j, 1]))
+                            Z0[mm, nn, 0] += g[0, 0] * ab + g[1, 0] * fac; Z0[mm, nn, 1] += g[0, 1] * ab + g[1, 1] * fac
+                            for f in range(m - 2): Z1[mm, nn, f] += g[0, f + 2] * ab + g[1, f + 2] * fac
+                    continue
+                n = 7 if near else 3; rp = rp7 if near else rp3; w = w7 if near else w3; qr = q7 if near else q3
+                tab = rem[pr] if near else tot[pr]; zero = rem0[pr] if near else none
+                for l in range(n):
+                    rq[l, 0] = qr[l, 0] * P[q, 0, 0] + qr[l, 1] * P[q, 1, 0] + qr[l, 2] * P[q, 2, 0] - cx
+                    rq[l, 1] = qr[l, 0] * P[q, 0, 1] + qr[l, 1] * P[q, 1, 1] + qr[l, 2] * P[q, 2, 1] - cy
+                M[:] = 0; PQ[:] = 0
+                for k in range(n):
+                    for l in range(n):
+                        ax = rp[k, 0] - rq[l, 0]; ay = rp[k, 1] - rq[l, 1]
+                        _between(tab, grid, ntab, ax * ax + ay * ay, zero, g)
+                        ww = w[k] * w[l]; dot = ww * (rp[k, 0] * rq[l, 0] + rp[k, 1] * rq[l, 1])
+                        ax = ww * rp[k, 0]; ay = ww * rp[k, 1]; bx = ww * rq[l, 0]; by = ww * rq[l, 1]
+                        for f in range(m):
+                            z = g[0, f]
+                            M[0, f] += ww * z; M[1, f] += ax * z; M[2, f] += ay * z; M[3, f] += bx * z; M[4, f] += by * z
+                            M[5, f] += dot * z; PQ[f] += ww * g[1, f]
+                h = 0.5 if p == q else 1.0; a = 1 / (area[p] * area[q])                 # Z = T + T^T below
+                if near:
+                    for f in range(m): PQ[f] += a * (near_q[f, 0] * PQn[c].real + near_q[f, 1] * PQn[c].imag)
+                for i in range(3):
+                    mm = tedge[p, i]
+                    if mm < 0: continue
+                    for j in range(3):
+                        nn = tedge[q, j]
+                        if nn < 0: continue
+                        fac = h * slen[p, i] * slen[q, j]; ax = u[i, 0]; ay = u[i, 1]; bx = P[q, j, 0] - cx; by = P[q, j, 1] - cy
+                        for f in range(m):                          # (r - P_i) . (r' - P_j), summed over the points
+                            v[f] = M[5, f] - bx * M[1, f] - by * M[2, f] - ax * M[3, f] - ay * M[4, f] + (ax * bx + ay * by) * M[0, f] + PQ[f]
+                        if near:
+                            x = a * PAn[c, i, j].real; y = a * PAn[c, i, j].imag
+                            for f in range(m): v[f] += near_A[f, 0] * x + near_A[f, 1] * y
+                        Z0[mm, nn, 0] += fac * v[0]; Z0[mm, nn, 1] += fac * v[1]
+                        for f in range(m - 2): Z1[mm, nn, f] += fac * v[f + 2]
+                if near: c += 1
+    # Z = T + T^T in place, by blocks (every block pair touches its own entries)
+    B = 64; nb_ = (Ne + B - 1) // B
+    for ib in nb.prange(nb_):
+        i0 = ib * B; i1 = min(i0 + B, Ne)
+        for j0 in range(i0, Ne, B):
+            for i in range(i0, i1):
+                for j in range(max(i, j0), min(j0 + B, Ne)):
+                    for f in range(2):
+                        x = Z0[i, j, f] + Z0[j, i, f]; Z0[i, j, f] = x; Z0[j, i, f] = x
+                    for f in range(m - 2):
+                        t = Z1[i, j, f] + Z1[j, i, f]; Z1[i, j, f] = t; Z1[j, i, f] = t
+
+
 def combine(Ws, c):
     """sum_l c[l] Ws[l] of equal matrices."""
     out = np.empty_like(Ws[0])
