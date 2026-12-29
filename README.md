@@ -183,9 +183,16 @@ r.far_field(k, theta=np.radians([0, 90]), phi=0.0)     # E_theta, E_phi times th
 **How it works.** The Green's functions are those of the infinite layers without a ground plane, so a ground is a sheet
 of metal like any other and may have any shape. Around the board, a ring of polarisation currents cancels the layers that
 go on there, which leaves a board that ends at its edge. Only the metal and the ring carry unknowns: there is no mesh
-in the substrate or in the air. The matrix is filled at three frequencies in one pass (f · Z(f) is quadratic in between),
-and one factorisation in single precision serves the whole band as preconditioner of a reduced basis. A band is about
-0.8 GHz wide on a board of 40 mm and 0.5 GHz on one of 100 mm; wider sweeps are split.
+in the substrate or in the air. The matrix is symmetric, and one half of it is filled at four frequencies in one pass
+(f · Z(f) is cubic in between). One factorisation L·Lᵀ in single precision serves the whole band as preconditioner of a
+reduced basis, for all ports at once. A band is about 1.3 GHz wide on a board of 40 mm and 0.75 GHz on one of 100 mm; wider
+sweeps are split.
+
+**Vias.** The current density around a via falls with the distance from it, which would take many small triangles on every
+layer that the via passes. Large triangles that meet in the centre of the via surround it instead. They have the usual
+functions between the vias, the exact current around a via for what flows into it, and a web of small triangles only for the
+integrals. The metal of an inverted-F antenna on four copper layers with 8 vias has 3,100 unknowns this way instead of 7,000.
+The error against a much finer mesh is not larger: 0.003 in S on average over 23 random boards with vias.
 
 On a board much thinner than the triangles (less than 1/330 of the wavelength in the substrate, 0.2 mm at 2.4 GHz) the two
 faces share one mesh. Their currents nearly cancel, and with different triangles on the two faces the rest that is left over
@@ -260,10 +267,10 @@ the time of the MoM that of the sweep. *Fine FEM* is a mesh refined far beyond t
 
 | Antenna | Unknowns | Time, MoM / FEM | Resonance, MoM / FEM / fine FEM | Largest difference of S11 from the fine FEM | Radiation efficiency at 2.45 GHz, MoM / FEM / fine FEM |
 |---|---|---|---|---|---|
-| Patch, board 40 × 40 mm | 2,383 | 0.5 / 46 s | 2.439 / 2.432 / 2.435 GHz | 0.07 | 54.0 / 52.4 / 52.4 % |
-| Patch, board 60 × 60 mm | 2,129 | 0.6 / 45 s | 2.473 / 2.466 / 2.469 GHz | 0.06 | 47.1 / 46.8 / 47.0 % |
-| Patch, substrate 40 × 40 mm on a ground of 60 × 60 mm | 2,566 | 0.6 / 54 s | 2.475 / 2.467 / 2.470 GHz | 0.07 | 48.4 / 47.8 / 48.2 % |
-| Inverted-F antenna 1 mm from the edge of 30 × 45 mm | 1,116 | 0.3 / 22 s | 2.439 / 2.454 / 2.450 GHz | 0.08 | 89.3 / 90.3 / 90.3 % |
+| Patch, board 40 × 40 mm | 2,562 | 0.5 / 46 s | 2.439 / 2.432 / 2.435 GHz | 0.07 | 54.1 / 52.4 / 52.4 % |
+| Patch, board 60 × 60 mm | 2,124 | 0.4 / 45 s | 2.473 / 2.466 / 2.469 GHz | 0.06 | 47.1 / 46.8 / 47.0 % |
+| Patch, substrate 40 × 40 mm on a ground of 60 × 60 mm | 2,745 | 0.5 / 54 s | 2.475 / 2.467 / 2.470 GHz | 0.07 | 48.4 / 47.8 / 48.2 % |
+| Inverted-F antenna 1 mm from the edge of 30 × 45 mm | 1,223 | 0.2 / 22 s | 2.444 / 2.454 / 2.450 GHz | 0.08 | 89.1 / 90.3 / 90.3 % |
 
 With an infinite board the resonance of the first patch comes out at 2.476 GHz. The far field of all four antennas, E_θ
 and E_φ, lies within 2 % of its peak from that of the FEM in every direction, also below the board and along it. The
@@ -274,18 +281,18 @@ on substrates of 0.25 to 1.6 mm).
 
 A patch fed through a slot (line on the underside of 0.508 mm, slotted ground, patch on 1.6 mm above it, board 50 × 50 mm) and
 an inverted-F antenna on a board of four metal layers (30 × 45 mm, 0.2 + 1.1 + 0.2 mm, ground on all layers, joined by vias).
-The FEM is that of Hertzon at ΔS = 0.02 to 0.09, the fine FEM has 58,000 and 94,000 tetrahedra:
+The FEM is that of Hertzon at ΔS = 0.02 to 0.09, the fine FEM has 58,000 and 124,000 tetrahedra:
 
 | Antenna | Unknowns | Time, MoM / FEM | Best match, MoM / FEM / fine FEM | Largest difference of S11 from the fine FEM | Radiation efficiency, MoM / fine FEM |
 |---|---|---|---|---|---|
-| Patch over a slot, 4.2–5.6 GHz | 3,499 | 3 / 40 s | 4.585 / 4.501 / 4.585 GHz | 0.09 | 89.8 / 90.4 % at 4.9 GHz |
-| Inverted-F, four layers, 2–3 GHz | 7,766 | 24 / 138 s | 2.395 / 2.405 / 2.405 GHz | 0.09 | 87.7 / 88.5 % at 2.4 GHz |
+| Patch over a slot, 4.2–5.6 GHz | 3,502 | 1 / 40 s | 4.585 / 4.501 / 4.585 GHz | 0.09 | 89.7 / 90.4 % at 4.9 GHz |
+| Inverted-F, four layers, 2–3 GHz | 5,158 | 3 / 138 s | 2.398 / 2.405 / 2.405 GHz | 0.07 | 87.9 / 88.5 % at 2.4 GHz |
 
 The slot is hard for the FEM: its adaptive result at ΔS = 0.09 is up to 0.25 away from that of the fine mesh, which had small
 tetrahedra at the slot from the start.
 
 A via that takes a line from the top through two grounds to the underside (14 × 8 mm, 0.25 + 0.8 + 0.25 mm) has S11 and S21 within
-0.06 of the FEM (81,977 tetrahedra) from 3 to 3.75 GHz. Above that the two grounds resonate, see [Limitations](#limitations).
+0.05 of the FEM (81,977 tetrahedra) from 3 to 3.75 GHz. Above that the two grounds resonate, see [Limitations](#limitations).
 
 ### Filters and a thin patch, with both models
 
@@ -297,16 +304,16 @@ loss:
 
 | Layout | Model | Mesh | Unknowns | Time | Result |
 |---|---|---|---|---|---|
-| Patch, 0.25 mm FR4 | `Model` | fast | 2,771 | 3 s | 2.548 GHz |
-|  | `BoardModel` | fast | 3,389 | 3 s | 2.548 GHz |
-| Edge-coupled filter, 0.508 mm | `Model` | fast | 2,517 | 3 s | 4.773–5.106 GHz (−0.2 % / −0.7 %), 1.85 dB |
-|  | `Model` | accurate | 5,767 | 9 s | 4.771–5.118 GHz (−0.3 % / −0.5 %), 1.78 dB |
-|  | `BoardModel` | fast | 3,240 | 6 s | 4.788–5.140 GHz (+0.1 % / −0.1 %), 1.84 dB |
-|  | `BoardModel` | accurate | 5,236 | 16 s | 4.782–5.132 GHz (0.0 % / −0.2 %), 1.81 dB |
-| Hairpin filter, 0.508 mm | `Model` | fast | 2,869 | 3 s | 2.362–2.616 GHz (−0.5 % / −2.3 %), 1.43 dB |
-|  | `Model` | accurate | 7,876 | 11 s | 2.361–2.635 GHz (−0.6 % / −1.5 %), 1.38 dB |
-|  | `BoardModel` | fast | 2,683 | 1 s | 2.351–2.632 GHz (−1.0 % / −1.7 %), 1.30 dB |
-|  | `BoardModel` | accurate | 3,397 | 1 s | 2.356–2.637 GHz (−0.8 % / −1.4 %), 1.28 dB |
+| Patch, 0.25 mm FR4 | `Model` | fast | 2,771 | 1.8 s | 2.548 GHz |
+|  | `BoardModel` | fast | 3,379 | 1.3 s | 2.548 GHz |
+| Edge-coupled filter, 0.508 mm | `Model` | fast | 2,517 | 2.0 s | 4.773–5.106 GHz (−0.2 % / −0.7 %), 1.85 dB |
+|  | `Model` | accurate | 5,767 | 5.2 s | 4.771–5.118 GHz (−0.3 % / −0.5 %), 1.78 dB |
+|  | `BoardModel` | fast | 3,230 | 1.9 s | 4.788–5.140 GHz (+0.1 % / −0.1 %), 1.84 dB |
+|  | `BoardModel` | accurate | 5,242 | 4.3 s | 4.782–5.132 GHz (0.0 % / −0.2 %), 1.81 dB |
+| Hairpin filter, 0.508 mm | `Model` | fast | 2,869 | 1.5 s | 2.362–2.616 GHz (−0.5 % / −2.3 %), 1.43 dB |
+|  | `Model` | accurate | 7,876 | 7.0 s | 2.361–2.635 GHz (−0.6 % / −1.5 %), 1.38 dB |
+|  | `BoardModel` | fast | 2,673 | 0.4 s | 2.351–2.632 GHz (−1.0 % / −1.7 %), 1.30 dB |
+|  | `BoardModel` | accurate | 3,383 | 0.6 s | 2.356–2.638 GHz (−0.8 % / −1.4 %), 1.28 dB |
 
 The 3D FEM gives 2.548 GHz for the patch (111 s), 4.783–5.144 GHz and 1.82 dB for the edge-coupled filter (435 s). For
 the hairpin filter it gives 2.394–2.700 GHz and 1.14 dB (392 s), and 2.375–2.676 GHz on the finest mesh that fits into
@@ -361,14 +368,18 @@ Boards of finite size (`BoardModel`):
 
 - All layers have the outline of the board, which must be thin compared with the wavelength: the field in the ring around
   the board is taken as constant over the thickness of all layers.
-- Where two planes both end exactly at the edge of the board, the resonances of the space between them come out 1 to 3 % too
-  low: planes of 14 × 8 mm joined by two vias have it at 4.14 GHz (FEM 4.19 GHz), between two more layers at 4.06 GHz (FEM
-  4.18 GHz). With the planes 3 mm inside the edge they agree (4.073 and 4.075 GHz).
+- Where two planes both end at the edge of the board, the resonances of the space between them come out up to 1 % too low.
+  Planes of 14 × 8 mm on 0.8 mm, joined by two vias, have it at 4.163 GHz (FEM 4.193 GHz), between two more layers at
+  4.147 GHz (4.180 GHz); with the planes 0.2 mm inside the edge at 4.098 (4.108) and 4.056 GHz (4.065 GHz), 3 mm inside at
+  4.070 (4.074) and 3.986 GHz (3.983 GHz). Until version 0.3.1 the error was up to 3 %: the current in the layers around the
+  board now differs from layer to layer in a narrow strip along such edges, which takes about 10 % more unknowns there.
 - Ports are lumped, without a feed line that is taken out of the result. Vias are ideal conductors.
-- S11 of the antennas above is within 0.09 of the fine FEM over the whole band, resonances within 0.5 %. `mesh_level="accurate"`
+- S11 of the antennas above is within 0.09 of the fine FEM over the whole band, resonances within about 0.3 %. `mesh_level="accurate"`
   changes S11 by about 0.02. Without loss, the radiated power is within 1 % of the accepted power.
-- The matrix is solved in single precision: below about 10 MHz the S-parameters are off by up to 1 %.
-- Memory grows with N²: 5,000 unknowns need 0.9 GB.
+- The matrix is filled and solved in single precision, which sets a lowest frequency. On boards of 30 to 45 mm the error of S
+  from this is below 0.005 from 100 MHz on, up to 0.05 at 50 MHz, and it can reach 0.1 and more below 30 MHz. A sweep
+  estimates it (`BoardSweep.error`) and says in its log where it is larger than 0.005.
+- Memory grows with N²: 5,000 unknowns need 0.7 GB, 10,000 need 2.7 GB.
 
 Infinite model (`Model`):
 

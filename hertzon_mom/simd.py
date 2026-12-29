@@ -1,7 +1,7 @@
 """Vectors of 8 or 16 numbers, raw pointers and atomic counters for numba functions.
 
 Numba turns a loop into vector instructions only when it can prove that this is allowed. The matrix fill of the board
-solver (boardfill) works on small groups of numbers, three complex frequencies or eight points, where that mostly
+solver (boardfill) works on small groups of numbers, four complex frequencies or eight points, where that mostly
 fails. Here such a group is a type of its own: +, -, *, /, comparisons and the functions below act on all its numbers
 at once, on every processor that LLVM knows (AVX, AVX-512, NEON).
 """
@@ -227,22 +227,14 @@ def log8(typingctx, v):
 
 
 @intrinsic
-def add_packed(typingctx, dst, src):
-    """dst += src for eight entries of six numbers in dst and eight (the last two unused) in src."""
+def turn(typingctx, v):
+    """Four complex numbers, first all real parts, then all imaginary parts, times i."""
     def codegen(context, builder, sig, args):
-        b = builder
-        t = ir.VectorType(ir.FloatType(), 16)
-        d, s = (b.bitcast(p, t.as_pointer()) for p in args)
-        at = lambda p, k: b.gep(p, [ir.Constant(ir.IntType(32), k)])
-        v = [b.load(at(s, k), align=4) for k in range(4)]
-        used = [k for k in range(64) if k % 8 < 6]
-        for i in range(3):
-            k = used[16 * i:16 * i + 16]
-            k = [j - 16 * i for j in k]                      # they lie in v[i] and v[i + 1]
-            w = b.shuffle_vector(v[i], v[i + 1], ir.Constant(ir.VectorType(ir.IntType(32), 16), k))
-            b.store(b.fadd(b.load(at(d, i), align=4), w, flags=('fast',)), at(d, i), align=4)
-        return context.get_dummy_value()
-    return types.none(dst, src), codegen
+        t = args[0].type
+        k = ir.Constant(ir.VectorType(ir.IntType(32), 8), [12, 13, 14, 15, 0, 1, 2, 3])
+        minus = builder.fneg(args[0]) if hasattr(builder, 'fneg') else builder.fsub(ir.Constant(t, [-0.0] * 8), args[0])
+        return builder.shuffle_vector(args[0], minus, k)
+    return v(v), codegen
 
 
 @intrinsic

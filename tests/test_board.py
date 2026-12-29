@@ -7,7 +7,7 @@ from shapely.ops import unary_union
 
 from hertzon_mom import BoardModel, sweep, zc_hj
 from hertzon_mom.board import C0, ETA0, MU0, far_fields
-from hertzon_mom.boardmesh import coarse, triangulate
+from hertzon_mom.boardmesh import Layout, coarse, triangulate
 
 MM = 1e-3
 
@@ -52,6 +52,14 @@ def test_antenna_on_a_small_board_agrees_with_fem(geo, f, fem):
     assert abs(r.s[:, 0, 0] - fem).max() < 0.085
 
 
+def test_ring_beside_an_antenna_without_ground(monkeypatch):
+    """The field of an antenna at the edge of the board reaches far into the ring, which has to be fine enough there."""
+    f = np.linspace(2.2e9, 2.7e9, 6)
+    s = BoardModel(inverted_f(), 4.4, 0.02).sweep(f, power=False).s
+    monkeypatch.setattr(Layout, 'RING', (0.3, 90, (0.25, 0.25), 12, 8))
+    assert abs(s - BoardModel(inverted_f(), 4.4, 0.02).sweep(f, power=False).s).max() < 0.01
+
+
 @pytest.mark.parametrize('h, f0', [(0.1e-3, 2.4912e9), (0.05e-3, 2.4749e9)], ids=['0.1 mm', '0.05 mm'])
 def test_patch_on_a_board_much_thinner_than_its_triangles(h, f0):
     """The resonance lies where ever finer meshes put it. The triangles are 6 mm long: with meshes of their own on the two
@@ -67,7 +75,7 @@ def test_patch_on_a_board_much_thinner_than_its_triangles(h, f0):
 
 
 def test_power_without_loss_is_radiated_or_reflected():
-    r = BoardModel(inverted_f(), 4.4).sweep(np.linspace(2e9, 3e9, 11))
+    r = BoardModel(inverted_f(), 4.4).sweep(np.linspace(2e9, 3.6e9, 17))
     assert len(r.boards) == 2                    # also at the ends of the bands
     assert r.balance['radiated'] / (1 - r.balance['reflected']) == pytest.approx(1, abs=0.01)
     assert r.balance['radiated'][4, 0] > 0.95
@@ -219,3 +227,11 @@ def test_pattern_of_a_patch_goes_on_through_the_horizon():
     th = np.radians([0, 30, 60, 80, 90, 100, 120, 150, 180])
     e = 20 * np.log10(abs(r.far_field(0, th, np.pi / 2)[0]))
     assert e - e[0] == pytest.approx([0, -1.2, -4.6, -8.1, -10.1, -12.1, -13.3, -9.3, -7.4], abs=0.5)
+
+
+def test_says_where_the_frequency_is_too_low():
+    """Currents in closed loops drown in the rounding errors of single precision at a low frequency."""
+    m, said = BoardModel(inverted_f(), 4.4, 0.02, sigma=5.8e7), []
+    r = m.sweep([4e6, 0.6e9, 1.2e9, 2.4e9], power=False, warn=said.append)
+    assert r.error[0] > 5e-3 and r.error[1:].max() < 1e-3
+    assert len(said) == 1 and said[0].startswith('0.004 to 0.004 GHz') and 'too low' in said[0]
