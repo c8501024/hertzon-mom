@@ -5,6 +5,7 @@ from shapely.affinity import translate
 from shapely.geometry import Point, box, mapping
 from shapely.ops import unary_union
 
+import hertzon_mom.boardmodel as boardmodel
 from hertzon_mom import BoardModel, sweep, zc_hj
 from hertzon_mom.board import C0, ETA0, MU0, far_fields
 from hertzon_mom.boardmesh import Layout, coarse, triangulate
@@ -229,9 +230,11 @@ def test_pattern_of_a_patch_goes_on_through_the_horizon():
     assert e - e[0] == pytest.approx([0, -1.2, -4.6, -8.1, -10.1, -12.1, -13.3, -9.3, -7.4], abs=0.5)
 
 
-def test_says_where_the_frequency_is_too_low():
-    """Currents in closed loops drown in the rounding errors of single precision at a low frequency."""
+def test_says_where_s_may_be_wrong(monkeypatch):
+    f = [4e6, 0.6e9, 1.2e9, 2.4e9]
     m, said = BoardModel(inverted_f(), 4.4, 0.02, sigma=5.8e7), []
-    r = m.sweep([4e6, 0.6e9, 1.2e9, 2.4e9], power=False, warn=said.append)
-    assert r.error[0] > 5e-3 and r.error[1:].max() < 1e-3
-    assert len(said) == 1 and said[0].startswith('0.004 to 0.004 GHz') and 'too low' in said[0]
+    r = m.sweep(f, power=False, warn=said.append)
+    assert r.error.max() < 1e-3 and not said
+    monkeypatch.setattr(boardmodel, 'UNSURE', 1e-9)
+    m.sweep(f, power=False, warn=said.append)
+    assert len(said) == len(r.boards) and said[0].startswith('0.004 to 0.6 GHz: S may be off by')

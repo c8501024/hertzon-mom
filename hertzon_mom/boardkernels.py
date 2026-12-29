@@ -30,6 +30,8 @@ END = 1 + np.linalg.solve(np.arange(8.0)[None] ** np.arange(8)[:, None], [-0.5, 
 POINTS = 30000                                   # steps of a table, at most (thin layers on a large board)
 LEVEL, COARSER = 200, 8                          # after this many steps, the steps of a table are longer by this factor
 IMAGES = 4                                       # images of a charge that are integrated exactly for close pairs, at most
+POWERS = np.array([0, 2, 3, 4])                  # of the frequency in the matrix of a band that starts at zero
+SAMPLES = np.array([0.038, 0.309, 0.691, 0.962])  # and the frequencies that it comes from, parts of the highest one
 
 
 class Layers:
@@ -263,6 +265,19 @@ class Kernels:
         a, m, b = T[:, :, at].reshape(len(fs), len(self.keys), 3, -1).transpose(2, 1, 3, 0)
         self.T = np.stack([m, (b - a) / (2 * du), (b - 2 * m + a) / du ** 2])  # (3, kernels, nodes, frequencies)
         self.T[1, :, 0], self.T[2, :, 0] = (b - m)[:, 0] / du, 0
+
+    def expand(self):
+        """From the values at the SAMPLES of a band that starts at zero to the factors of the POWERS of the frequency. The
+        kernels of the magnetic field begin with the square. Those of the electric field have a linear term, but it is the same
+        at all distances and so does nothing between currents that leave no charge in total."""
+        V = SAMPLES[:, None] ** POWERS
+        full, magnetic = np.linalg.inv(V), np.zeros((NF, NF))
+        magnetic[1:] = np.linalg.pinv(SAMPLES[:, None] ** (POWERS[1:] - 2)) / SAMPLES ** 2
+        for i, key in enumerate(self.keys):
+            M = magnetic if key[0] in 'almk' else full
+            self.T[:, i] = self.T[:, i] @ M.T
+            if key in self.images:
+                self.images[key] = {d: M @ c for d, c in self.images[key].items()}
 
     def table(self, names):
         """Table of the kernels (names, or None), the factors c of their c / rho parts, the table without the images, factors

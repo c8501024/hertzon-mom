@@ -116,7 +116,8 @@ def test_half_of_the_matrix_is_all_of_it(model):
     Z[i, j] = Z[j, i] = b.entries(i, j)
     b.facing, facing = [], b.facing              # without the loss of currents that face each other
     x = np.random.default_rng(1).normal(size=(b.N, 6)) @ [[1, 1j, 0], [0, 1, 0], [0, 0, 2], [1j, 0, 1], [1, 0, 0], [0, 1, 1]]
-    y = np.einsum('ijf,jk->ikf', Z, b.scale[:, None] * x) * b.scale[:, None, None]
+    scale = b.scale[:b.N]
+    y = np.einsum('ijf,jk->ikf', Z, scale[:, None] * x) * scale[:, None, None]
     assert abs(b.times(x) - y).max() < 1e-6 * abs(y).max()
     b.facing = facing
     s = b.sweep(F, tol=1e-6)

@@ -15,6 +15,8 @@ from .boardmesh import LEVELS, Layout, layered
 from .solver import _free_memory
 
 REACH = 1.7                                      # half of the phase (rad) across the board that one band may change by
+START = 3.0                                      # and the phase that the band from zero on reaches
+LOW = 2 / 3                                      # a sweep that starts above this part of it does without this band
 UNSURE = 5e-3                                    # estimated error of S from which on the log says so
 
 
@@ -68,12 +70,17 @@ class BoardModel:
         self.t_mesh = time.time() - t
 
     def bands(self, f):
-        """Frequency bands [(lo, hi)] with all frequencies f, each narrow enough for one Board."""
+        """Frequency bands [(lo, hi)] with all frequencies f, each narrow enough for one Board. Low frequencies are in one
+        that starts at zero: in the others, which are faster, currents in closed loops drown in the rounding errors of single
+        precision there. On thin layers these reach further up."""
         x0, y0, x1, y1 = self.layout.board.bounds
-        out, f = [], np.unique(f)
+        out, f, a, b = [], np.unique(f), np.hypot(x1 - x0, y1 - y0), max(x1 - x0, y1 - y0)
+        top = START * C0 / (2 * np.pi * (a + 2 ** 1.5 * 0.6 * b))
+        if f[0] < (1 if self.layout.far else LOW) * top:
+            out, f = [(0.0, top)], f[f > top]
         while len(f):
             lo = f[0]
-            size = np.hypot(x1 - x0, y1 - y0) + 2 ** 1.5 * min(0.19 * C0 / lo, 0.6 * max(x1 - x0, y1 - y0))
+            size = a + 2 ** 1.5 * min(0.19 * C0 / lo, 0.6 * b)
             width = max(2 * REACH * C0 / (2 * np.pi * size), 0.04 * lo)
             n = max(1, int(np.ceil((f[f < lo + 4 * width].max() - lo) / width - 1e-9)))  # bands of equal width at the end
             hi = f[f <= lo + min(width, (f[f < lo + 4 * width].max() - lo) / n) * (1 + 1e-9)].max()
@@ -84,8 +91,9 @@ class BoardModel:
 
     def sweep(self, freqs, z0=50.0, power=True, tol=None, log=None, warn=None):
         """Solves at the frequencies (Hz). z0: reference impedance, one or one per port. power=False: S only, which is
-        faster. tol: error of S allowed in the solution, by default 2e-4, with power 1e-6. log is called with lines about
-        the progress, warn (by default log) with those about results that may be wrong. Returns a BoardSweep."""
+        faster. tol: error of S allowed in the solution, by default 2e-4, with power 1e-6 (1e-5 at low frequencies). log is
+        called with lines about the progress, warn (by default log) with those about results that may be wrong. Returns a
+        BoardSweep."""
         warn = warn or log
         f = np.atleast_1d(np.asarray(freqs, float))
         if self.layout is None:
@@ -111,9 +119,10 @@ class BoardModel:
                     need += sum(8.0 * len(p.spots[1]) * (metal - p.T.shape[1]) for p in own)
                 if need > 0.9 * _free_memory():
                     raise MemoryError('%d unknowns need %.1f GB of memory' % (N, need * 1e-9))
-                board = Board(self.geo['h'], self.geo['er'], o.sheets, ring, nodes(lo, hi), o.walls, o.vias, self.gaps,
-                              self.copper, o.bare, o.far, o.skin)
-                out.s[k] = board.sweep(f[k], z0[inside], tol or (1e-6 if power else 2e-4))[:, self.order][:, :, self.order]
+                board = Board(self.geo['h'], self.geo['er'], o.sheets, ring, nodes(lo, hi) if lo else hi, o.walls, o.vias,
+                              self.gaps, self.copper, o.bare, o.far, o.skin)
+                fine = tol or (2e-4 if not power else 1e-6 if lo else 1e-5)
+                out.s[k] = board.sweep(f[k], z0[inside], fine)[:, self.order][:, :, self.order]
                 if power:
                     for name, x in board.balance().items():
                         out.balance.setdefault(name, np.zeros((len(f), P)))[k] = x[:, self.order]
@@ -127,7 +136,7 @@ class BoardModel:
                 if warn and (bad := board.error > UNSURE).any():
                     warn('%.4g to %.4g GHz: S may be off by %.1g, %s' % (
                         f[k][bad].min() / 1e9, f[k][bad].max() / 1e9, board.error.max(), 'the solution has not converged'
-                        if lo * o.board.length > 0.3 * C0 else 'the frequency is too low for single precision'))
+                        if board.left.max() > UNSURE else 'single precision is too coarse for it'))
         return out
 
 
@@ -145,7 +154,7 @@ class BoardSweep:
     f: frequencies (Hz), s: S-parameters (f, port, driven port), names: the ports, balance: where the power goes that a
     matched source offers to a port while the other ports are matched, parts of 1, each (f, port): 'radiated' (the total
     efficiency), 'copper', 'substrate', 'reflected', 'ports' (into the other ports). error (f): estimated error of S from
-    the iteration and from single precision, which is too coarse for low frequencies; not that of the mesh."""
+    the iteration and from the matrix in single precision, not that of the mesh."""
 
     def __init__(self, model, f, z0):
         self.model, self.f, self.z0, self.names = model, f, z0, model.names

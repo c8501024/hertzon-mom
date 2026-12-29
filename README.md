@@ -188,6 +188,17 @@ in the substrate or in the air. The matrix is symmetric, and one half of it is f
 reduced basis, for all ports at once. A band is about 1.3 GHz wide on a board of 40 mm and 0.75 GHz on one of 100 mm; wider
 sweeps are split.
 
+**Low frequencies.** The magnetic field of a current in a closed loop falls with the square of the frequency against the field
+of the charges. In single precision it drowns in the rounding errors, and until version 0.3.3 the results of antennas with a
+shorted arm, loops and lines were wrong below about 100 MHz. A sweep that starts lower than about 0.7 GHz (board of 30 × 45 mm)
+now begins with a band from zero on. The currents that leave charges on the metal and those in closed loops are separate
+unknowns there, each with its own power of the frequency, and the resistance of the metal is a term of its own. The iteration
+starts from the direct currents in the metal, so that the milliohms of a trace are right at any tolerance. S agrees with a dense
+solution of the same matrix within 2e-4 from 1 kHz on. A ring of copper, 1 mm wide with a diameter of 20 mm, has 49.2 nH and
+31.5 mΩ at 1 kHz (by formula, for a current spread evenly, 48.8 nH and 31.0 mΩ) and 48.0 nH at 30 MHz (47.4 nH for a current that
+crowds at the edges), a printed coil with four turns on 40 × 40 mm 1.157 µH at 13.56 MHz (1.143 µH). The band takes 0.1 to 0.5 s
+on such boards.
+
 **Vias.** The current density around a via falls with the distance from it, which would take many small triangles on every
 layer that the via passes. Large triangles that meet in the centre of the via surround it instead. They have the usual
 functions between the vias, the exact current around a via for what flows into it, and a web of small triangles only for the
@@ -376,9 +387,11 @@ Boards of finite size (`BoardModel`):
 - Ports are lumped, without a feed line that is taken out of the result. Vias are ideal conductors.
 - S11 of the antennas above is within 0.09 of the fine FEM over the whole band, resonances within about 0.3 %. `mesh_level="accurate"`
   changes S11 by about 0.02. Without loss, the radiated power is within 1 % of the accepted power.
-- The matrix is filled and solved in single precision, which sets a lowest frequency. On boards of 30 to 45 mm the error of S
-  from this is below 0.005 from 100 MHz on, up to 0.05 at 50 MHz, and it can reach 0.1 and more below 30 MHz. A sweep
-  estimates it (`BoardSweep.error`) and says in its log where it is larger than 0.005.
+- The loss in the metal is that of a current that crowds at the edges of a trace. For a line over a ground it is within about
+  10 % of a calculation with the current resolved over the cross-section, from 1 kHz to 30 MHz. For a trace far from all other
+  metal, such as a ring, it is right up to 3 MHz and 12 to 18 % too low between 10 and 30 MHz.
+- `BoardSweep.error` estimates the error of S from the iteration and from the matrix in single precision, and the log of a sweep
+  says where it is larger than 0.005. It does not contain the error of the mesh.
 - Memory grows with N²: 5,000 unknowns need 0.7 GB, 10,000 need 2.7 GB.
 
 Infinite model (`Model`):
