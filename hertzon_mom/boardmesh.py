@@ -12,7 +12,7 @@ import shapely
 from shapely.geometry import LineString, MultiPoint, Polygon, shape
 from shapely.ops import polygonize, unary_union
 
-from .board import C0, GRID, Part, Wall
+from .board import C0, GRID, Part, Star, Wall
 from .mesh import port_frame
 
 SNAP = 1e-7                                      # m, grid of the geometry
@@ -106,12 +106,13 @@ def least(*fs):
     return lambda p: np.min([f(p) for f in fs], 0)
 
 
-def triangulate(region, lines, size, fixed=(), whole=False):
+def triangulate(region, lines, size, fixed=(), whole=False, single=()):
     """Triangles of a region that follow the closed lines; size(points): length of the triangle sides on the lines, in
     between it is interpolated. A straight line between two corners gets at least two sides, those in fixed get what
-    size says. whole: triangles between the lines stay in one piece. Returns vertices and triangles (counter-clockwise)."""
-    lines, fixed = ([LineString(r.coords) for r in x] for x in (rings(region) + list(lines), fixed))
-    net = shapely.union_all(lines + fixed, grid_size=GRID)
+    size says, those in single one. whole: triangles between the lines stay in one piece. Returns vertices and triangles
+    (counter-clockwise)."""
+    lines, fixed, single = ([LineString(r.coords) for r in x] for x in (rings(region) + list(lines), fixed, single))
+    net = shapely.union_all(lines + fixed + single, grid_size=GRID)
     shapely.prepare(region)
     faces = [f for f in polygonize(net) if region.contains(f.representative_point())]
     loops = [[f.exterior, *f.interiors] for f in faces]
@@ -144,6 +145,8 @@ def triangulate(region, lines, size, fixed=(), whole=False):
     c = np.zeros((len(e), 17))
     np.cumsum((q[:, 1:] + q[:, :-1]) / 32 * np.linalg.norm(B - A, axis=1)[:, None], 1, out=c[:, 1:])
     n = np.maximum(1 + two, np.ceil(c[:, -1] - 0.15)).astype(int)
+    if single:
+        n[shapely.distance(shapely.MultiLineString(single), shapely.points((A + B) / 2)) < 10 * GRID] = 1
     first = np.cumsum(np.append(0, n - 1))
     own = np.repeat(np.arange(len(e)), n - 1)
     m = np.arange(first[-1]) - first[own] + 1
@@ -267,6 +270,9 @@ class Layout:
                                                  # least (m); parts of the layers between the sheets; share of the edge
                                                  # from which on it is done
     VIA = 0.8, 2.5                               # growth of the triangles around vias; radius from line to line
+    STAR = 1.3, 0.75, 2.0, 1.7, 1.8              # large triangles around vias (board.Star), length of their sides: over the
+                                                 # size there, over the distance to the next line, over that of their neighbours, over the radius of the via at
+                                                 # least; radius from line to line of the web in them
 
     def __init__(self, geo, fmax, level='fast'):
         h, er, vias, ports = geo['h'], geo['er'].real, geo['vias'], geo['ports']
@@ -287,7 +293,7 @@ class Layout:
         self.gap = {i: min([abs(z[i] - z[j]) for j in self.next[i]], default=self.h) for i in used}
         self.metal = metal = {i: region(geo['metal'].get(i) or [], self.gap[i], self.q * lams[i] / 10) for i in used}
         self.cuts, self.rects, self.near = ({i: [] for i in used} for _ in range(3))
-        self.walls, self.gaps, self.posts = [], [], {i: [] for i in used}
+        self.walls, self.gaps, self.posts, self.holes = [], [], {i: [] for i in used}, {i: [] for i in used}
         self.barrels(vias)
         self.vias = len(self.walls)
         self.names, self.order = [], []
@@ -316,8 +322,7 @@ class Layout:
                 groups[-1].append(j)
             else:
                 groups.append([j])
-        self.sheets = {i: p for g in reversed(groups) for i, p in (self.together(g[::-1]) if len(g) > 1 else
-                                                                 {g[0]: self.sheet(g[0])}).items()}
+        self.sheets = {i: p for g in reversed(groups) for i, p in self.mesh(g[::-1]).items()}
         # images of a charge that are integrated exactly although there are many: up to 0.3 triangles away
         self.far = 0.3 * self.q * self.lam / self.TOP[1] if len(groups) < len(full) else 0.0
 
@@ -385,6 +390,7 @@ class Layout:
                 first[i] = len(self.cuts[i])
                 self.cuts[i] += [(p, q, (p[1] - q[1], q[0] - p[0])) for p, q in ends]
                 self.posts[i].append(Polygon(a))
+                self.holes[i].append(((x * SNAP, y * SNAP), a, first[i]))
             for lo, hi in sorted(steps):
                 self.walls += [Wall(lo, hi, (first[lo] + k, first[hi] + k)) for k in range(n)]
         for i, p in self.posts.items():
@@ -514,34 +520,112 @@ class Layout:
         """Lines at these distances from the edges of m, where m is wider than four times the distance."""
         return [r for d in widths for r in rings(grown(grown(m, -2 * d), d))]
 
-    def sheet(self, k):
-        """Part with the metal on interface k."""
-        lines, size, edges, around = self.plan(k)
-        v, t = triangulate(self.metal[k], lines, size, around, self.N > 1)
-        return Part(v, t, cuts=self.cuts[k], rows=edges)
-
-    def together(self, group):
-        """{interface: Part} for sheets that are much closer to each other than their triangles are long, from one mesh: the
-        same triangles wherever they have metal. The currents of the two sheets nearly cancel. Different triangles leave a
-        rest that stores more energy than the field between them: the resonance of a patch would come out percents too low."""
-        plans = [self.plan(k, group) for k in group]
-        sizes = []
-        for k, (_, size, _, _) in zip(group, plans):
+    def mesh(self, group):
+        """{interface: Part} of the sheets in the group. Sheets that are much closer to each other than their triangles are
+        long share one mesh: the same triangles wherever they have metal. The currents of two such sheets nearly cancel.
+        Different triangles leave a rest that stores more energy than the field between them: the resonance of a patch would
+        come out percents too low."""
+        plans = {k: self.plan(k, group if len(group) > 1 else ()) for k in group}
+        stars = self.stars(group, plans) if self.N > 1 else []
+        lines, fixed, sizes, taken = [], [], [], [x[2] for x in stars]
+        for k, (own, size, _, inner, largest) in plans.items():
+            left = [i for i, x in enumerate(self.holes[k]) if not any(x[0] == y[0] for y in stars)]
+            posts = [self.posts[k][i] for i in left]
+            fixed += [p.exterior for p in posts]
+            if self.N > 1 and posts:
+                size.append(grow(1.3 * np.sqrt(min(p.area for p in posts) / np.pi), unary_union(posts), self.VIA[0], largest))
+                fixed += self.webs(posts, inner.difference(unary_union(taken)) if taken else inner,
+                                   own + [p.exterior for p in taken], largest)
+            if stars:
+                least_ = 0.1 * min(np.sqrt(x[2].area) for x in stars)
+                size.append(grow(least_, MultiPoint([x[0] for x in stars]), self.VIA[0], largest))
+            if not size or self.hot[k].is_empty and len(size) == len(self.near[k]):
+                size.append(lambda p, largest=largest: np.full(len(p), largest))
             m = self.metal[k]
             shapely.prepare(m)
-            sizes.append(size if self.hot[k].is_empty else
+            size = least(*size)
+            sizes.append(size if len(group) == 1 or self.hot[k].is_empty else
                          lambda p, m=m, size=size: size(p) + shapely.distance(m, shapely.points(p)))
-        near = least(*sizes)
-        v, t = triangulate(unary_union([self.metal[k] for k in group]),
-                           [r for k in group for r in rings(self.metal[k])] + [x for p in plans for x in p[0]],
-                           lambda p: self.THIN[1] * near(p), [x for p in plans for x in p[3]], self.N > 1)
-        c = v[t].mean(1)
-        return {k: Part(v, t[shapely.contains_xy(self.metal[k], *c.T)], cuts=self.cuts[k], rows=p[2])
-                for k, p in zip(group, plans)}
+            lines += own if len(group) == 1 else rings(m) + own
+        near, factor = least(*sizes), 1 if len(group) == 1 else self.THIN[1]
+        spokes = [LineString([c, x]) for c, _, p, *_ in stars for x in p.exterior.coords[:-1]]
+        v, t = triangulate(unary_union([self.metal[k] for k in group]), lines, lambda p: factor * near(p), fixed, self.N > 1,
+                           [p.exterior for p in taken] + spokes)
+        v, t, webs = self.web(v, t, stars)
+        c, out = v[t].mean(1), {}
+        for k in group:
+            on = shapely.contains_xy(self.metal[k], *c.T) if len(group) > 1 else slice(None)
+            own = [Star(i, w, x[4].get(k)) for x, (i, w) in zip(stars, webs) if self.metal[k].contains(shapely.Point(x[0]))]
+            out[k] = Part(v, t[on], cuts=self.cuts[k], rows=plans[k][2], stars=own)
+        return out
+
+    def stars(self, group, plans):
+        """Where vias of the sheets in the group have room for large triangles around them, see board.Star: centre, corners
+        of the via, polygon, number of lines in the web, {interface: first cut of the via there}."""
+        posts, out = {}, []
+        for k in group:
+            for c, p, cut in self.holes[k]:
+                posts.setdefault((c, p.tobytes()), (p, {}))[1][k] = cut
+        if not posts:
+            return out
+        over, gap, uneven, room, step = self.STAR
+        lines = shapely.union_all([LineString(r.coords) for k in group for r in rings(self.metal[k]) + plans[k][0]])
+        shapely.prepare(lines)
+        size = least(*(f for k in group for f in plans[k][1])) if any(plans[k][1] for k in group) else None
+        largest = min(plans[k][4] for k in group)
+        centres = np.array([c for c, _ in posts])
+        for (c, _), (p, cuts) in posts.items():
+            r = np.linalg.norm(p - c, axis=1)
+            u = (p - c) / r[:, None]
+            most = over * largest
+            ray = shapely.intersection(shapely.linestrings(np.stack([np.broadcast_to(c, u.shape), c + most * u], 1)), lines)
+            R = np.where(shapely.is_empty(ray), most, gap * shapely.distance(shapely.Point(c), ray))
+            R = np.where(np.isfinite(R), R, most)
+            d = centres - c                      # half of the way to the other vias
+            along = u @ d.T
+            with np.errstate(divide='ignore', invalid='ignore'):
+                R = np.minimum(R, np.where(along > 0, 0.45 * (d ** 2).sum(1) / along, np.inf).min(1))
+            for _ in range(20):
+                small = R > over * size(c + R[:, None] * u) if size else np.zeros(len(R), bool)
+                R = np.where(small, 0.85 * R, R)
+                R = np.minimum(R, uneven * np.minimum(np.roll(R, 1), np.roll(R, -1)))
+                tip = np.round((c + R[:, None] * u) / SNAP) * SNAP
+                sector = shapely.polygons(np.stack([np.broadcast_to(c, u.shape), tip, np.roll(tip, -1, 0)], 1))
+                hit = shapely.intersects(lines, sector)
+                R = np.where(hit | np.roll(hit, 1), 0.85 * R, R)
+                if not (hit.any() or small.any()):
+                    break
+            else:
+                continue
+            if (R > room * r).all():
+                out.append((c, p, Polygon(tip), max(1, int(np.ceil(np.log((R / r).mean()) / np.log(step)))), cuts))
+        return out
+
+    @staticmethod
+    def web(v, t, stars):
+        """Divides the large triangles around the vias into a web: new vertices and triangles, and for every star the numbers
+        of its centre and of the vertices of its web."""
+        if not stars:
+            return v, t, []
+        key = lambda x: [tuple(y) for y in np.round(np.asarray(x) / GRID).astype(np.int64)]
+        number = {k: i for i, k in enumerate(key(v))}
+        found, n, more = [], len(v), []
+        for c, p, polygon, m, _ in stars:
+            tip = np.asarray(polygon.exterior.coords)[:-1]
+            r, R = np.linalg.norm(p - c, axis=1), np.linalg.norm(tip - c, axis=1)
+            w = c + (r * (R / r) ** (np.arange(m)[:, None] / m))[..., None] * ((tip - c) / R[:, None])
+            w[0] = p
+            more.append(w.reshape(-1, 2))
+            found.append((number[key([c])[0]], np.concatenate([n + np.arange(w[..., 0].size).reshape(m, -1),
+                                                               [[number[x] for x in key(tip)]]])))
+            n += w[..., 0].size
+        t = t[~np.isin(t, [c for c, _ in found]).any(1)]
+        return np.concatenate([v, *more]), np.concatenate([t, *(Star(*x).triangles() for x in found)]), found
 
     def plan(self, k, group=()):
-        """For the mesh of the metal on interface k: lines, function with the size of the triangles, rows along the edges (see
-        Part.sharpen), lines around vias. group: interfaces that share the mesh, they have lines along their edges already."""
+        """For the mesh of the metal on interface k: lines, functions with the size of the triangles (the smallest counts),
+        rows along the edges (see Part.sharpen), region inside of the rows, largest size. group: interfaces that share the
+        mesh, they have lines along their edges already."""
         m, h, lam, q, d1 = self.metal[k], self.gap[k], self.lams[k], self.q, self.strip[k]
         size = [grow(s * q, x, 0.5, 1.0) for x, s in self.near[k]]
         sheet = m if self.N == 1 else unary_union(self.wide(k, m))
@@ -584,19 +668,12 @@ class Layout:
             if new:
                 done = unary_union([LineString(r.coords) for r in new]).buffer(0.1 * h)
             size += [grow(q * lam / self.GROUND[0], unary_union(rings(self.hot[j])), self.GROUND[2], largest)]
-        around = [p.exterior for p in self.posts[k]]
-        if self.N > 1 and around:
-            size += [grow(1.3 * np.sqrt(min(p.area for p in self.posts[k]) / np.pi), unary_union(self.posts[k]), self.VIA[0],
-                          largest)]
-            around += self.webs(k, inner, lines + self.rects[k], largest)
-        if not size or self.hot[k].is_empty and len(size) == len(self.near[k]):
-            size.append(lambda p: np.full(len(p), largest))
-        return lines + self.rects[k], least(*size), edges, around
+        return lines + self.rects[k], size, edges, inner, largest
 
-    def webs(self, k, inner, lines, largest):
-        """Lines around the vias on interface k that let the triangles grow quickly with the distance from them: polygons with
-        VIA[1] times the radius of the last one, the first one joined to the via by spokes where nothing is in the way."""
-        posts, out = self.posts[k], []
+    def webs(self, posts, inner, lines, largest):
+        """Lines around the vias posts that let the triangles grow quickly with the distance from them: polygons with VIA[1]
+        times the radius of the last one, the first one joined to the via by spokes where nothing is in the way."""
+        out = []
         taken = unary_union([LineString(x.coords) for x in lines]) if lines else Polygon()
         centre = np.array([p.centroid.coords[0] for p in posts])
         radius = np.sqrt([p.area / np.pi for p in posts])

@@ -370,15 +370,16 @@ def work(Y, start, lowest, to, unknown, share, lock, counter, chunks, parts, blo
 @inline
 def add_row(dst, src, w, lowest, own, n, first, to, unknown, share):
     """dst += w * src for the n functions or pulses from row `first` of T on, of which the first `own` are unknowns of their
-    own. src is empty for unknowns below lowest."""
+    own. src is empty for unknowns below lowest: their places belong to other rows."""
     if own:
         u = unknown[to[first]]
         for m in range(max(lowest - u, 0), own):
             store(dst, 8 * (u + m), load8(dst, 8 * (u + m)) + w * load8(src, 8 * m))
     for m in range(own, n):
         for e in range(to[first + m], to[first + m + 1]):
-            u = 8 * unknown[e]
-            store(dst, u, load8(dst, u) + (w * share[e]) * load8(src, 8 * m))
+            u = unknown[e]
+            if u >= lowest:
+                store(dst, 8 * u, load8(dst, 8 * u) + (w * share[e]) * load8(src, 8 * m))
 
 
 @jit

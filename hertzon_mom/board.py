@@ -160,6 +160,43 @@ class Elements:
         return (x * a[:, :, 0, None]).sum(1), (x * a[:, :, 1, None]).sum(1), x.sum(1)
 
 
+class Star:
+    """The metal around a via on one sheet: flat triangles from its centre to a polygon with as many corners, at any distance.
+    They carry the usual functions of large triangles, and one more function per side of the via, whose current flows
+    in from there and thins out with the distance. A web of small triangles in them serves for the integrals.
+
+    centre: number of a vertex, web (lines around the via, corners): vertices, the first line is the side of the via, the
+    last one the polygon. cut: number of its first cut (Part), None where the via does not touch the sheet."""
+
+    def __init__(self, centre, web, cut=None):
+        self.centre, self.web, self.cut = centre, web, cut
+
+    def triangles(self):
+        c, w = np.broadcast_to(self.centre, self.web.shape[1]), self.web
+        k, out = np.roll(np.arange(w.shape[1]), -1), []
+        out.append(np.stack([c, w[0], w[0, k]], 1))
+        for j, (p, s) in enumerate(zip(w[:-1], w[1:])):
+            q, r = p[k], s[k]
+            one = (np.arange(len(k)) + j) % 2 == 0  # the diagonals alternate
+            out += [np.where(one, [p, r, q], [p, s, q]).T, np.where(one, [p, s, r], [q, s, r]).T]
+        return np.concatenate(out)
+
+    def edges(self):
+        """Edges inside the sectors, without the sides of the via: from, to, sector, line around the via that they begin at, and
+        the third corner of the triangle on their left side where they are diagonals (else -1). To their right
+        lies the outside or the next triangle."""
+        w = self.web
+        n = w.shape[1]
+        i, k, out = np.arange(n), np.roll(np.arange(n), -1), []
+        for j in range(1, len(w) - 1):
+            out.append((w[j], w[j, k], i, np.full(n, j), np.full(n, -1)))
+        for j in range(len(w) - 1):
+            one = (i + j) % 2 == 0
+            out.append((np.where(one, w[j], w[j + 1]), np.where(one, w[j + 1, k], w[j, k]), i, np.full(n, j),
+                        np.where(one, w[j, k], w[j])))
+        return [np.concatenate(x) for x in zip(*out)]
+
+
 class Part(Elements):
     """Triangles (vertices v, corners t) with their edge functions: per triangle up to three functions f with charge g
     (vector amplitude g / 2).
@@ -167,12 +204,16 @@ class Part(Elements):
     open: boundary edges carry half functions, their line charge sits on the boundary (rim, elements of their own).
     cuts: segments (a, b, into) where vertical currents join the sheet: every mesh edge there gets a half function on
     each side (numbered last, current density 1 out of the triangle), half has their edges, segments and sides.
-    rows: (region, width) of the narrow rows of triangles along the edges of the metal, see sharpen."""
+    rows: (region, width) of the narrow rows of triangles along the edges of the metal, see sharpen. stars: see Star.
 
-    def __init__(self, v, t, open=False, cuts=(), rows=()):
+    The unknowns of the part are the functions up to `own`, the functions of the large triangles in the stars that lie on the
+    lines from the centre, and the currents across the cuts elsewhere. T: shares of the unknowns in all functions,
+    out: the functions for a current of 1 A that leaves the metal across each of the cuts."""
+
+    def __init__(self, v, t, open=False, cuts=(), rows=(), stars=()):
         c = v[t].mean(1)
         t = t[np.argsort(np.round(c[:, 0] / 3e-3) * 1e3 + c[:, 1])]  # neighbours close in memory
-        self.v, self.t, self.cuts, self.rows = v, t, cuts, rows
+        self.v, self.t, self.cuts, self.rows, self.stars = v, t, cuts, rows, stars
         P, n = v[t], len(t)
         d = P[:, 1:] - P[:, :1]
         self.area = (d[:, 0, 0] * d[:, 1, 1] - d[:, 0, 1] * d[:, 1, 0]) / 2
@@ -181,8 +222,9 @@ class Part(Elements):
         a, b = t[:, [1, 2, 0]], t[:, [2, 0, 1]]
         e = np.minimum(a, b) * len(v) + np.maximum(a, b)
         le = np.linalg.norm(v[a] - v[b], axis=2)
-        _, first, inv, cnt = np.unique(e.ravel(), return_index=True, return_inverse=True, return_counts=True)
+        key, first, inv, cnt = np.unique(e.ravel(), return_index=True, return_inverse=True, return_counts=True)
         inv = inv.reshape(-1)
+        find = lambda a, b: np.searchsorted(key, np.minimum(a, b) * len(v) + np.maximum(a, b))
         A, B = v[a.ravel()[first]], v[b.ravel()[first]]
         cut = np.full(len(cnt), -1)
         for k, (x, y, _) in enumerate(cuts):
@@ -192,11 +234,18 @@ class Part(Elements):
             q = r @ u / L
             on = (abs(r[..., 0] * u[1] - r[..., 1] * u[0]) < 5 * GRID * L) & (q > -5 * GRID) & (q < L + 5 * GRID)
             cut[on.all(0)] = k
+        inside = np.zeros(len(key), bool)
+        for x in stars:
+            i, j, *_ = x.edges()
+            w = np.concatenate([np.broadcast_to(x.centre, (1, x.web.shape[1])), x.web])
+            inside[find(np.concatenate([i, w[:-1].ravel(), x.web[0]]),
+                        np.concatenate([j, w[1:].ravel(), np.roll(x.web[0], -1)]))] = True
         keep = (cut < 0) & (True if open else cnt == 2)
-        k = np.flatnonzero(keep)
-        nf = len(k)
+        k, more = np.flatnonzero(keep & ~inside), np.flatnonzero(keep & inside)
+        own, nf = len(k), len(k) + len(more)
         num = np.full(len(cnt), nf)
-        num[k[np.argsort(first[k])]] = np.arange(nf)
+        num[k[np.argsort(first[k])]] = np.arange(own)
+        num[more] = own + np.arange(len(more))
         sign = np.where(first[inv] == np.arange(3 * n), 1.0, -1.0).reshape(n, 3)
         f = num[inv].reshape(n, 3)
         g = np.where(f < nf, sign * le, 0)
@@ -214,13 +263,86 @@ class Part(Elements):
         self.weight = np.ones(n)
         super().__init__(total, cen, s, 2 * self.area / s, P, moments((P - cen[:, None]) / np.sqrt(12)), f, g,
                          np.einsum('kv,nvd->nkd', Q7, P), halved(P, 2), W7, np.tile(W7 / 4, 4))
-        self.own = nf
+        self.own = own
         if open:
             one = np.flatnonzero(keep & (cnt == 1))
             i, j = first[one] // 3, first[one] % 3
             f, g = np.full((len(one), 3), nf), np.zeros((len(one), 3))
             f[:, 0], g[:, 0] = num[one], -le[i, j]
             self.rim = Elements.pieces(v[a[i, j]], v[b[i, j]], nf, f, g)
+        self.combine(find, num, (a.ravel() < b.ravel())[first], len(key), nf)
+
+    def combine(self, find, num, up, edges, nf):
+        """T and out. find: number of the edge between two vertices, num: its function, whose current flows to the right on
+        the way from the lower to the higher vertex number (up) or to the left, edges: number of edges, nf: of the first
+        half function."""
+        v, own = self.v, self.own
+        T, out, n = [(np.arange(own), np.arange(own), np.ones(own))], [], own
+        half = np.full((2, edges), -1)           # numbers of the half functions outside and inside of the cuts
+        done = np.zeros(len(self.cuts), bool)
+        if len(self.cuts):
+            h = self.half
+            half[h['inner'].astype(int), h['edge']] = nf + np.arange(len(h['cut']))
+
+        def side(a, b):
+            """Function of the edge from a to b, and 1 where its current flows to the right."""
+            e = find(a, b)
+            return num[e], np.where(up[e] == (a < b), 1.0, -1.0)
+
+        for x in self.stars:
+            w, c = x.web, v[x.centre]
+            i = np.arange(w.shape[1])
+            k = np.roll(i, -1)
+            tip = v[w[-1]]
+            cross = lambda a, b: a[..., 0] * b[..., 1] - a[..., 1] * b[..., 0]
+            within = cross(v[w] - c, v[w[:, k]] - c) / 2  # area of every sector up to every line
+            area, long = within[-1], np.linalg.norm(tip - c, axis=1)
+            edge, right = side(w[-1], w[-1, k])      # the functions on the polygon
+
+            def coarse(a, b, i):
+                """Current to the right over the edges from a to b in the sectors i, for the functions of the large triangles:
+                unknowns and densities."""
+                d = v[b] - v[a]
+                o = np.stack([d[:, 1], -d[:, 0]], 1) / np.linalg.norm(d, axis=1)[:, None]
+                m = (v[a] + v[b]) / 2
+                side = np.linalg.norm(tip[k[i]] - tip[i], axis=1)
+                flow = lambda p, l: l / (2 * area[i]) * ((m - p) * o).sum(1)
+                return ((edge[i], right[i] * flow(c, side)), (n + i, -flow(tip[k[i]], long[i])),
+                        (n + k[i], flow(tip[i], long[k[i]])))
+
+            rim = np.concatenate([np.broadcast_to(x.centre, (1, len(i))), w])
+            f, s = side(rim[:-1].ravel(), rim[1:].ravel())
+            T.append((f, n + np.tile(i, len(w)), -s))
+            a, b, at, line, corner = x.edges()
+            f, s = side(a, b)
+            T += [(f, u, y * s) for u, y in coarse(a, b, at)]
+            a0, b0, side0 = w[0], w[0, k], np.linalg.norm(v[w[0, k]] - v[w[0]], axis=1)
+            if x.cut is None:
+                f, s = side(a0, b0)
+                T += [(f, u, y * s) for u, y in coarse(a0, b0, i)]
+            else:                                # charge density the same all over the large triangle
+                share = within[:, at] / area[at]
+                flow = share[line, np.arange(len(at))] - 1
+                flow = flow + np.where(corner < 0, 0, cross(v[b] - v[a], v[corner] - v[a]) / 2 / area[at])
+                out.append((f, x.cut + at, flow * s / np.linalg.norm(v[b] - v[a], axis=1)))
+                for z, y in ((0, 1 - within[0] / area), (1, within[0] / area)):
+                    f = half[z, find(a0, b0)]
+                    out.append((f, x.cut + i, y / side0))
+                    T += [(f, u, y * (2 * z - 1)) for u, y in coarse(a0, b0, i)]
+                done[x.cut + i] = True
+            n += len(i)
+        if len(self.cuts):
+            o = np.lexsort((h['inner'], h['edge']))  # pairs of halves of one edge: outer, inner
+            o = o[~done[h['cut'][o]]]
+            two = np.flatnonzero(h['edge'][o][1:] == h['edge'][o][:-1])
+            u = n + np.arange(len(two))
+            T += [(nf + o[two], u, np.ones(len(u))), (nf + o[two + 1], u, -np.ones(len(u)))]
+            n += len(u)
+            k = np.flatnonzero(h['inner'] & ~done[h['cut']])
+            out.append((nf + k, h['cut'][k], 1 / np.bincount(h['cut'][k], h['le'][k], len(self.cuts))[h['cut'][k]]))
+        build = lambda x, m: sparse.csr_matrix((np.concatenate([y[2] for y in x]), (
+            np.concatenate([y[0] for y in x]), np.concatenate([y[1] for y in x]))), (self.n, m))
+        self.T, self.out = build(T, n), build(out, len(self.cuts)) if out else None
 
     def again(self):
         """The same triangles for further currents: a copy with functions of its own."""
@@ -229,11 +351,17 @@ class Part(Elements):
         return p
 
     def lowest(self):
-        """The first function in all triangles from the first one with a function on, for each of the functions `own`. They
-        are numbered along the triangles, so it is not far from the function itself."""
-        f = np.minimum(self.fn, self.own)
-        least = np.minimum.accumulate(f.min(1)[::-1])[::-1]
-        return least[np.unique(f, return_index=True)[1][:self.own] // 3]
+        """The first unknown in all triangles from the first one with an unknown on, for each of the unknowns. They are
+        numbered along the triangles, so it is mostly not far from the unknown itself."""
+        T, none = self.T.tocsr(), self.T.shape[1]
+        count = np.diff(T.indptr)
+        least = np.full(self.n + 1, none)
+        least[:-1][count > 0] = np.minimum.reduceat(T.indices, T.indptr[:-1][count > 0])
+        least = np.minimum.accumulate(least[self.fn].min(1)[::-1])[::-1]
+        first = np.full(self.n + 1, self.nt)
+        np.minimum.at(first, self.fn, np.arange(self.nt)[:, None])
+        T = T.tocsc()
+        return least[np.minimum.reduceat(first[T.indices], T.indptr[:-1])]
 
     def gram(self):
         """Integrals of f.f' over the metal, each triangle times its weight, as a sparse matrix."""
@@ -381,9 +509,8 @@ class Board:
     __del__ = drop
 
     def number(self):
-        """Numbers the unknowns: sheet by sheet its functions, then the currents across its cuts, where two half functions
-        make one; the functions of the ring and the skin, then their vertical currents; the sides of the vias, one current
-        each; at last the walls that are ports, whose current is given.
+        """Numbers the unknowns: those of every sheet (Part), the functions of the ring and the skin, then their vertical
+        currents, the sides of the vias, one current each, at last the walls that are ports, whose current is given.
 
         T: how much of every unknown is in the functions and pulses of the parts. low: the first column that the fill needs in
         every row of the matrix, start: where the rows begin (boardfill), size: number of entries."""
@@ -394,29 +521,20 @@ class Board:
             row.append(r), col.append(c), share.append(np.broadcast_to(x, len(r)))
 
         for i, p in self.sheets.items():
-            put(p.first + np.arange(p.own), n + np.arange(p.own), 1.0)
+            T = p.T.tocoo()
+            put(p.first + T.row, n + T.col, T.data)
             low.append(n + p.lowest())
-            if len(p.cuts):
-                h = p.half
-                at = p.first + p.own + np.arange(len(h['cut']))
-                o = np.lexsort((h['inner'], h['edge']))  # pairs of halves of one edge: outer, inner
-                two = np.flatnonzero(h['edge'][o][1:] == h['edge'][o][:-1])
-                for k, x in ((o[two], 1.0), (o[two + 1], -1.0)):
-                    put(at[k], n + p.own + np.arange(len(two)), x)
-                low.append(np.full(len(two), n))
-                n += len(two)
-                k = np.flatnonzero(h['inner'])
-                cut = h['cut'][k]
-                L = np.bincount(cut, h['le'][k], len(p.cuts))
-                for end, x in ((1, -1), (0, 1)):  # the walls that come from below, those that go up from here
-                    of = np.full(len(p.cuts), -1)
-                    for j, w in enumerate(self.walls):
-                        if (w.lo, w.hi)[end] == i:
-                            of[w.at[end]] = j
-                    on = np.flatnonzero(of[cut] >= 0)
-                    j = of[cut[on]]
-                    put(at[k[on]], -1 - j, x * sign[j] / L[cut[on]])  # walls: their numbers follow
-            n += p.own
+            n += T.shape[1]
+            for end, x in ((1, -1), (0, 1)):     # the walls that come from below, those that go up from here
+                of = np.full(len(p.cuts), -1)
+                for j, w in enumerate(self.walls):
+                    if (w.lo, w.hi)[end] == i:
+                        of[w.at[end]] = j
+                if (of >= 0).any():
+                    T = p.out.tocoo()
+                    on = of[T.col] >= 0
+                    j = of[T.col[on]]
+                    put(p.first + T.row[on], -1 - j, x * sign[j] * T.data[on])  # walls: their numbers follow
         for p in self.around:
             put(p.first + np.arange(p.n), n + np.arange(p.n), 1.0)
             low.append(np.full(p.n, n))
