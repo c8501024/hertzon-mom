@@ -5,8 +5,8 @@ It is meant to fill the gap in [Hertzon](https://github.com/c8501024/hertzon) be
 (analytic models, milliseconds) and 3D FEM (whole structures, minutes). It computes planar layouts such as
 filters, couplers and feed networks with full electromagnetic coupling in seconds.
 
-> **Status: 0.2, experimental.** Several metal layers, ground planes (stripline), vias, lumped edge ports,
-> far field and surface currents, and since 0.2 boards of finite size, validated against Hertzon's 3D FEM. Hertzon
+> **Status: 0.3, experimental.** Several metal layers, ground planes (stripline), vias, lumped edge ports,
+> far field and surface currents, and boards of finite size (since 0.3 with several layers), validated against Hertzon's 3D FEM. Hertzon
 > uses it for its experimental solution type "Planar MoM": a 3D design of a layered board is solved with this package.
 
 There are two solvers:
@@ -14,8 +14,8 @@ There are two solvers:
 | | `Model` | `BoardModel` |
 |---|---|---|
 | Substrate and ground | infinite | end at the edge of the board, any outline |
-| Layers | several, with inner ground planes | one, metal on both faces |
-| Good for | multilayer boards, large arrays and feed networks | boards with one layer: small antennas, antennas at the board edge, slotted grounds, filters |
+| Layers | several, with inner ground planes | several, metal of any shape on every interface |
+| Good for | large arrays and feed networks, E and H fields in the layers | small antennas, antennas at the board edge, slotted grounds, patches fed through a slot, filters |
 | Ports | feed line with its own impedance | lumped, from the ground to the line or across a gap |
 
 ![Hairpin filter, MoM against 3D FEM](docs/img/hairpin_accurate.png)
@@ -148,8 +148,9 @@ lower half space and changes the pattern near the horizon: `BoardModel` computes
 
 ## Boards that end at their edge
 
-`BoardModel` solves metal on the two faces of a dielectric board of any outline, with a ground that is as large as it is
-drawn, or none at all: antennas on small boards, inverted-F antennas beside the ground, lines over slots. The metal may
+`BoardModel` solves metal on a dielectric board of any outline with one or more layers. A ground is as large as it is
+drawn, on any interface, or there is none at all: antennas on small boards, inverted-F antennas beside the ground, lines
+over slots, boards with inner ground planes. The metal may
 also be larger than the dielectric.
 
 ```python
@@ -175,9 +176,9 @@ r.far_field(k, theta=np.radians([0, 90]), phi=0.0)     # E_theta, E_phi times th
 
 `python examples/finite_board.py` computes the two antennas of the picture above and compares them with 3D FEM.
 
-**How it works.** The Green's functions are those of the infinite slab without a ground plane, so the ground is a sheet
-of metal like any other and may have any shape. Around the board, a ring of polarisation currents cancels the slab that
-goes on there, which leaves a board that ends at its edge. Only the metal and the ring carry unknowns: there is no mesh
+**How it works.** The Green's functions are those of the infinite layers without a ground plane, so a ground is a sheet
+of metal like any other and may have any shape. Around the board, a ring of polarisation currents cancels the layers that
+go on there, which leaves a board that ends at its edge. Only the metal and the ring carry unknowns: there is no mesh
 in the substrate or in the air. The matrix is filled at three frequencies in one pass (f · Z(f) is quadratic in between),
 and one factorisation in single precision serves the whole band as preconditioner of a reduced basis. A band is about
 0.8 GHz wide on a board of 40 mm and 0.5 GHz on one of 100 mm; wider sweeps are split.
@@ -224,6 +225,21 @@ With an outline `"board"` the dictionary describes a board of finite size, and `
 top at `ref`, the middle of the end of the line; `dir` points out of the line. A port with `gap` lies in the metal of
 one face: `ref` is the middle of its edge on the reference side and `dir` points across the gap to the driven metal. Vias
 connect the two faces.
+
+A board with several layers has them under `"layers"`, from the bottom up, and its metal by interface, numbered from 0 for
+the underside to the number of layers for the top. Vias and ports from a ground to a line go `"from"` one interface `"to"`
+another (by default from 0 to the top), and a port across a gap has its interface as `"layer"`. A via connects all metal
+that it touches on its way; where it shall not, draw a hole around it.
+
+```json
+{
+  "layers": [ { "h": 0.000508, "er": 3.55, "tand": 0.0027 }, { "h": 0.0016, "er": 2.2, "tand": 0.0009 } ],
+  "board": { "type": "Polygon", "coordinates": [[[x, y], ...]] },
+  "metal": { "0": [ line ], "1": [ ground with a slot ], "2": [ patch ] },
+  "vias": [ { "x": 0.015, "y": 0.012, "r": 0.0002, "from": 0, "to": 1 } ],
+  "ports": [ { "name": "1", "ref": [x, y], "width": 0.00113, "dir": [0, -1], "from": 1, "to": 0 } ]
+}
+```
 
 ## Validation against 3D FEM
 
@@ -317,7 +333,8 @@ Below about 5,000 unknowns the GPU gains little, because filling the matrix domi
 
 Boards of finite size (`BoardModel`):
 
-- One substrate layer with metal on its two faces. The substrate must be thin compared with the wavelength.
+- All layers have the outline of the board, which must be thin compared with the wavelength: the field in the ring around
+  the board is taken as constant over the thickness of all layers.
 - Ports are lumped, without a feed line that is taken out of the result. Vias are ideal conductors.
 - S11 of the antennas above is within 0.09 of the fine FEM over the whole band, resonances within 0.5 %. `mesh_level="accurate"`
   changes S11 by about 0.02. Without loss, the radiated power is within 1 % of the accepted power.
@@ -360,7 +377,8 @@ hertzon_mom/
   io.py         geometry loader, Touchstone writer, one-call sweep
   boardmodel.py BoardModel: boards of finite size, sweep, power balance, currents, far field
   boardmesh.py  their mesh: rows along the metal edges, ring around the board, ports and vias
-  board.py      their solver: Green's functions of the slab, matrix, reduced basis, radiated power, losses
+  boardkernels.py  their Green's functions: layers with air on both sides, tables over the distance
+  board.py      their solver: matrix, reduced basis, radiated power, losses
   boardfill.py  their matrix fill (numba)
   simd.py       vector types, pointers and atomic counters for numba
   cli.py        command line
@@ -369,7 +387,7 @@ tools/          extract_hertzon.py (Hertzon .hzn -> geometry JSON)
 tests/          pytest
 ```
 
-Run the tests with `pytest`. They take about three minutes.
+Run the tests with `pytest`. They take about four minutes.
 
 ## License
 

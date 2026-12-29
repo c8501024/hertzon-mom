@@ -9,6 +9,7 @@ def load_geometry(path_or_dict):
     Each port: {'name', 'ref': [x, y] at the board edge (m), 'axis': 'X' or 'Y', 'width': line width (m)}.
     Optional 'vias': [{'x', 'y', 'r' (m), 'n' (polygon sides, default 8)}], plated holes to the ground plane.
     With 'board', the outline, and 'ground', the metal on the bottom, it is a board of finite size: see BoardModel.
+    'layers' and 'metal' instead of 'h', 'polys' and 'ground': such a board with several layers.
     """
     g = json.load(open(path_or_dict)) if not isinstance(path_or_dict, dict) else dict(path_or_dict)
     if 'h' not in g and 'h_mm' in g:      # early files stored metres under this key
@@ -21,7 +22,8 @@ def sweep(geometry, eps_r, tand, fmin, fmax, sigma=None, mesh_level='fast', npoi
 
     mesh_level: 'fast' (default cells) or 'accurate' (extra refinement along narrow slots between conductors).
     Returns (f, S, info) with S of shape (npoints, P, P).
-    A geometry with the outline of the board under 'board' is solved with BoardModel, the board ends there.
+    A geometry with the outline of the board under 'board' is solved with BoardModel, the board ends there; with 'layers' in the
+    geometry eps_r and tand are not used.
     """
     geometry = load_geometry(geometry)
     if 'board' in geometry:
@@ -29,6 +31,8 @@ def sweep(geometry, eps_r, tand, fmin, fmax, sigma=None, mesh_level='fast', npoi
         m = BoardModel(geometry, eps_r, tand, sigma=sigma, fmax=fmax, mesh_level=mesh_level)
         r = m.sweep(np.linspace(fmin, fmax, npoints), power=False, log=log)
         return r.f, r.s, {'unknowns': r.unknowns, 'full_solves': sum(b.steps for b in r.boards), 'model': m, 'result': r}
+    if eps_r is None:
+        raise ValueError('the permittivity eps_r is missing')
     from .solver import Model, rb_sweep
     m = Model(geometry, eps_r, tand, sigma=sigma, fmin=fmin, fmax=fmax, mesh_level=mesh_level)
     f, S, snaps, tm, err = rb_sweep(m, fmin, fmax, tol=tol, ngrid=npoints, gpu=gpu, log=log)

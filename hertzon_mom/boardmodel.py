@@ -1,5 +1,5 @@
-"""Planar circuits and antennas on a board of finite size: from a geometry dictionary to S-parameters, power balance,
-currents and far field.
+"""Planar circuits and antennas on a board of finite size, with one or more layers: from a geometry dictionary to
+S-parameters, power balance, currents and far field.
 
     model = BoardModel(geo, eps_r=4.4, tand=0.02, sigma=5.8e7, fmax=2.7e9)
     result = model.sweep(np.linspace(2.2e9, 2.7e9, 201))
@@ -11,17 +11,18 @@ import time
 import numpy as np
 
 from .board import C0, ETA0, Board, blas, far_fields
-from .boardmesh import LEVELS, Layout
+from .boardmesh import LEVELS, Layout, layered
 from .solver import _free_memory
 
 REACH = 1.0                                      # half of the phase (rad) across the board that one band may change by
 
 
 class BoardModel:
-    """Metal on the two faces of a dielectric board that ends at its outline, as does the ground.
+    """Metal on the layers of a dielectric board that ends at its outline, as does the ground.
 
-    geo: 'h' thickness of the board (m), 'board' its outline, 'polys' the metal on top, 'ground' the metal on the bottom
-    (polygons, GeoJSON or shapely, m), 'vias' [{'x', 'y', 'r', 'n': corners, 8}] between the two faces, and 'ports':
+    geo of a board with one layer: 'h' thickness of the board (m), 'board' its outline, 'polys' the metal on top, 'ground'
+    the metal on the bottom (polygons, GeoJSON or shapely, m), 'vias' [{'x', 'y', 'r', 'n': corners, 8}] between the two
+    faces, and 'ports':
 
     - from the ground on the bottom up to the end of a line on top: {'name', 'ref': middle of the end of the line,
       'width', 'dir': [dx, dy] outwards, or 'axis' 'X' or 'Y' where the line ends at the outer edge of the metal}. The
@@ -29,21 +30,27 @@ class BoardModel:
     - across a gap in the metal of one face: {'name', 'ref': middle of the edge on the reference side, 'width',
       'dir': [dx, dy] from there to the driven metal, 'gap': length of the gap, 'layer': 'top' or 'bottom'}
 
+    geo of a board with several layers: 'layers' [{'h', 'er', 'tand'}] from the bottom up, 'board', 'metal' {interface:
+    polygons}, with the interfaces numbered from 0, the underside, to the number of layers, the top. Grounds and planes are
+    metal like any other, on any interface. 'vias' have the ends 'from' and 'to', interfaces (default: the whole board), and
+    connect with all metal in between that they touch. Ports from a ground to a line: 'from' the interface of the ground,
+    'to' that of the line (default 0 and the top), ports across a gap: 'layer' is an interface.
+
     Ports are lumped: they are referred to the impedance given to sweep. sigma: conductivity of the metal (S/m), None:
     ideal; thickness: its thickness (m), for the loss only. fmax: highest frequency of interest, for the mesh, by default
     the highest one of the first sweep. mesh_level: 'fast' or 'accurate' (40 % finer).
     """
 
-    def __init__(self, geo, eps_r, tand=0.0, sigma=None, fmax=None, mesh_level='fast', thickness=35e-6):
+    def __init__(self, geo, eps_r=None, tand=0.0, sigma=None, fmax=None, mesh_level='fast', thickness=35e-6):
         if isinstance(geo, str):
             with open(geo) as fh:
                 geo = json.load(fh)
-        for k in ('h', 'board', 'polys', 'ports'):
+        for k in ('layers', 'metal', 'board', 'ports') if 'layers' in geo else ('h', 'board', 'polys', 'ports'):
             if k not in geo:
                 raise ValueError("the geometry of a board needs '%s'" % k)
         if mesh_level not in LEVELS:
             raise ValueError("mesh_level must be 'fast' or 'accurate'")
-        self.geo, self.er, self.level, self.fmax = geo, eps_r * (1 - 1j * tand), mesh_level, fmax
+        self.geo, self.level, self.fmax = layered(geo, eps_r, tand), mesh_level, fmax
         self.copper = (sigma, thickness) if sigma else None
         self.layout = None
         if fmax:
@@ -51,12 +58,11 @@ class BoardModel:
 
     def mesh(self):
         t = time.time()
-        self.layout = o = Layout(self.geo, self.er.real, self.fmax, self.level)
+        self.layout = o = Layout(self.geo, self.fmax, self.level)
         self.names = o.names
-        self.gaps = [((o.top, o.bottom)[k], np.flatnonzero(_inside(rect, (o.top, o.bottom)[k].c)), d, g)
-                     for k, rect, d, g in o.gaps]
+        self.gaps = [(o.sheets[k], np.flatnonzero(_inside(rect, o.sheets[k].c)), d, g) for k, rect, d, g in o.gaps]
         kinds = np.array([k == 'gap' for k, _ in o.order])
-        self.order = np.array([i - o.walls if k == 'wall' else i + (~kinds).sum() for k, i in o.order])
+        self.order = np.array([i if k == 'wall' else i + (~kinds).sum() for k, i in o.order])
         self.t_mesh = time.time() - t
 
     def bands(self, f):
@@ -94,11 +100,15 @@ class BoardModel:
                 if not len(k):
                     continue
                 ring = o.ring(lo, hi)
-                M = sum(p.n for p in (o.top, o.bottom, ring) if p) + ring.nt
-                if M * M * 32.0 > 0.9 * _free_memory():
-                    raise MemoryError('%d unknowns need %.1f GB of memory' % (M, M * M * 32e-9))
-                board = Board(o.top, o.bottom, ring, self.er, self.layout.h, (lo, (lo + hi) / 2, hi), walls=o.walls,
-                              gaps=self.gaps, copper=self.copper, bare=o.bare)
+                own = list(o.sheets.values())
+                M = sum(p.n for p in (*own, ring)) + ring.nt
+                need = M * M * 32.0
+                if self.copper and len(own) > 2:
+                    need += sum(8.0 * p.nt * (sum(q.n for q in own) - p.n) for p in own)
+                if need > 0.9 * _free_memory():
+                    raise MemoryError('%d unknowns need %.1f GB of memory' % (M, need * 1e-9))
+                board = Board(self.geo['h'], self.geo['er'], o.sheets, ring, (lo, (lo + hi) / 2, hi), o.walls, o.vias,
+                              self.gaps, self.copper, o.bare)
                 out.s[k] = board.sweep(f[k], z0[inside], tol or (1e-6 if power else 2e-4))[:, self.order][:, :, self.order]
                 if power:
                     for name, x in board.balance().items():
@@ -138,11 +148,11 @@ class BoardSweep:
         return self.boards[self.band[k]], self.at[k]
 
     def currents(self, k, port=0, sheet='top', power=1.0):
-        """Current density on one face at frequency number k with `power` watts offered to a port, the others matched:
-        nodes (m), tris, area (m^2), J (tris, 2) in A/m at the centroids and ComplexMag_J, as currents.surface_currents
-        gives them (plot_currents and write_vtk draw them)."""
+        """Current density on one sheet of metal ('top', 'bottom' or the number of an interface) at frequency number k with
+        `power` watts offered to a port, the others matched: nodes (m), tris, area (m^2), J (tris, 2) in A/m at the
+        centroids and ComplexMag_J, as currents.surface_currents gives them (plot_currents and write_vtk draw them)."""
         board, i = self._board(k)
-        p = board.sheets[{'top': 0, 'bottom': 1}[sheet]]
+        p = board.sheets[{'top': board.layers.N, 'bottom': 0}.get(sheet, sheet)]
         x, y, _ = p.currents(board.solution([i])[0, self.model.order[port]][:, None])
         J = np.concatenate([x, y], 1) / p.area[:, None] * power ** 0.5
         mag = np.sqrt((abs(J) ** 2).sum(1))
