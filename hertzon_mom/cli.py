@@ -7,7 +7,7 @@ def main(argv=None):
     from .io import sweep, write_touchstone
     p = argparse.ArgumentParser(prog='hertzon-mom', description=__doc__)
     p.add_argument('geometry')
-    p.add_argument('--er', type=float, required=True, help='relative permittivity of the substrate')
+    p.add_argument('--er', type=float, help="relative permittivity of the substrate (not with 'layers' in the geometry)")
     p.add_argument('--tand', type=float, default=0.0, help='loss tangent')
     p.add_argument('--sigma', type=float, default=None, help='metal conductivity in S/m (omit for PEC)')
     p.add_argument('--fmin', type=float, required=True)
