@@ -1,4 +1,4 @@
-"""Meshes for the board solver: metal on the two faces of a board and the ring around it, from a geometry dictionary.
+"""Meshes for the board solver: metal on the layers of a board and the ring around it, from a geometry dictionary.
 
 Charge and current of thin metal grow towards its edges. Rows of narrow triangles along the edges, and lines in the
 ground below the edges of the top metal, resolve this with few unknowns, since along the edges the triangles are as long
@@ -12,7 +12,7 @@ import shapely
 from shapely.geometry import LineString, MultiPoint, Polygon, shape
 from shapely.ops import polygonize, unary_union
 
-from .board import C0, GRID, Part
+from .board import C0, GRID, Part, Wall
 from .mesh import port_frame
 
 SNAP = 1e-7                                      # m, grid of the geometry
@@ -106,10 +106,10 @@ def least(*fs):
     return lambda p: np.min([f(p) for f in fs], 0)
 
 
-def triangulate(region, lines, size, fixed=()):
+def triangulate(region, lines, size, fixed=(), whole=False):
     """Triangles of a region that follow the closed lines; size(points): length of the triangle sides on the lines, in
     between it is interpolated. A straight line between two corners gets at least two sides, those in fixed get what
-    size says. Returns vertices and triangles (counter-clockwise)."""
+    size says. whole: triangles between the lines stay in one piece. Returns vertices and triangles (counter-clockwise)."""
     lines, fixed = ([LineString(r.coords) for r in x] for x in (rings(region) + list(lines), fixed))
     net = shapely.union_all(lines + fixed, grid_size=GRID)
     shapely.prepare(region)
@@ -175,8 +175,12 @@ def triangulate(region, lines, size, fixed=()):
             z = [x, *range(len(P) + o, len(P) + o + z - 1), y]
             tag.append([G.addLine(s + 1, t + 1) for s, t in zip(z[:-1], z[1:])])
         run = [tag[p] if s else [-x for x in reversed(tag[p])] for p, s in zip(piece.tolist(), (a < b).tolist())]
-        j = 0
+        j, ready = 0, []
         for l in loops:
+            if whole and len(l) == 1 and len(l[0].coords) == 4 and sum(map(len, run[j:j + 3])) == 3:
+                ready.append(j)
+                j += 3
+                continue
             c = []
             for r in l:
                 z = len(r.coords) - 1
@@ -196,10 +200,12 @@ def triangulate(region, lines, size, fixed=()):
                 gmsh.option.setNumber(k, x)
             if caller:
                 gmsh.model.setCurrent(caller)
-    at = np.zeros(int(ids.max()) + 1, int)
+    at = np.zeros(int(max(ids.max(), len(Q))) + 1, int)
     at[ids.astype(int)] = np.arange(len(ids))
     t = at[t.astype(int)].reshape(-1, 3)
     v = xyz.reshape(-1, 3)[:, :2]
+    if ready:
+        t = np.concatenate([t, at[1 + a[np.array(ready)[:, None] + np.arange(3)]]])
     d = v[t][:, 1:] - v[t][:, :1]
     s = d[:, 0, 0] * d[:, 1, 1] < d[:, 0, 1] * d[:, 1, 0]
     t[s] = t[s][:, ::-1]
@@ -213,83 +219,235 @@ def barrel(x, y, r, n):
     return np.round(np.stack([x + r * np.cos(a), y + r * np.sin(a)], 1) / SNAP) * SNAP
 
 
+def layered(geo, eps_r=None, tand=0.0):
+    """A geometry dictionary (see boardmodel.BoardModel) in the general form: thickness h and permittivity er (complex) of
+    the layers, metal {interface: polygons}, the ends of vias and ports as numbers of interfaces."""
+    if 'layers' in geo:
+        h = [float(x['h']) for x in geo['layers']]
+        er = [complex(x['er'] * (1 - 1j * x.get('tand', 0.0))) for x in geo['layers']]
+        metal = {int(i): p for i, p in geo['metal'].items()}
+    elif eps_r is None:
+        raise ValueError("the permittivity eps_r is missing (or 'layers' in the geometry)")
+    else:
+        h, er = [float(geo['h'])], [complex(eps_r * (1 - 1j * tand))]
+        metal = {1: geo['polys'], 0: geo.get('ground') or []}
+    N = len(h)
+    if any(not 0 <= i <= N for i in metal):
+        raise ValueError('metal lies on the interfaces 0 to %d' % N)
+    face = lambda x: {'top': N, 'bottom': 0}.get(x, x)
+    vias, ports = [], []
+    for v in geo.get('vias') or []:
+        vias.append({**v, 'from': face(v.get('from', 0)), 'to': face(v.get('to', N))})
+    for p in geo['ports']:
+        ports.append({**p, 'layer': face(p.get('layer', N))} if p.get('gap') else
+                     {**p, 'from': face(p.get('from', 0)), 'to': face(p.get('to', N))})
+    return dict(h=np.array(h), er=np.array(er), metal=metal, vias=vias, ports=ports, board=geo['board'])
+
+
 class Layout:
-    """The metal, ports and vias of a board (geometry dictionary, see boardmodel.BoardModel) and the meshes made from
-    them: top and bottom (Parts), and the ring, which depends on the frequency."""
+    """The metal, ports and vias of a board (geometry dictionary in the form of layered) and the meshes made from them:
+    sheets {interface: Part}, and the ring, which depends on the frequency.
+
+    Hot is the metal of lines and antennas, cold are large plates of ground, where little happens except below or above the
+    edges of the hot metal next to them."""
 
     # Sides of the triangles, as parts of the wavelength (denominators) and growth with the distance from the hot metal:
-    TOP = 14, 11, 8, 0.4                         # on top: at the edges, inside, in plates of ground; growth
-    GROUND = 14, 7, 0.6                          # on the bottom: below the edges of the hot metal, elsewhere; growth
+    TOP = 14, 11, 8, 0.4                         # with hot metal: at its edges, inside, in plates of ground; growth
+    GROUND = 14, 7, 0.6                          # ground: at the edges of the hot metal next to it, elsewhere; growth
     RING = 0.6, 60, 1.0, 8, 5                    # in the ring at hot metal: over the thickness of the board, over the
                                                  # wavelength; growth; largest and at the outer edge (wavelength in air)
-    STRIP = 0.02                                 # width of the rows at the edges over the thickness of the board, at most
+    STRIP = 0.02                                 # width of the rows at the edges over the distance to the next metal, at most
     ROWS = 1, 10, 50                             # distances of the lines along the edges over that width
-    THIN = 330, 1.2                              # boards thinner than this part of the wavelength: one mesh for both faces,
-                                                 # with triangles larger by this factor
+    THIN = 330, 1.2                              # layers between metal thinner than this part of the wavelength: one mesh
+                                                 # for both sheets, with triangles larger by this factor
+    CROSS = 0.5, 0.5                             # where lines cross slots: over the distance between the sheets; growth
+    SLOT = 8, 20                                 # slots: narrower and longer than the wavelength over these numbers
+    VIA = 0.8, 2.5                               # growth of the triangles around vias; radius from line to line
 
-    def __init__(self, geo, er, fmax, level='fast'):
-        self.h = h = float(geo['h'])
-        self.q = LEVELS[level]
-        self.lam = lam = C0 / fmax / np.sqrt((er + 1) / 2)
-        self.board = region([geo['board']], h, lam / 5)
-        metal = [region(geo.get(k) or [], h, self.q * lam / 10) for k in ('polys', 'ground')]
-        self.vias = [barrel(v['x'], v['y'], v['r'], int(v.get('n', 8))) for v in geo.get('vias') or []]
-        self.cuts, self.gaps, self.near = ([], []), [], []  # near: ports with the size of the mesh around them
-        self.rects = ([], [])                    # lines around the ports, per sheet
-        metal = [unary_union([m, *map(Polygon, self.vias)]) if self.vias else m for m in metal]
-        for a in self.vias:                      # the inside of the polygon is always metal
-            for x, y in zip(a, np.roll(a, -1, 0)):
-                for c in self.cuts:
-                    c.append((x, y, (x[1] - y[1], y[0] - x[0])))
-        self.walls = len(self.cuts[0])
-        self.names, self.order, cold = [], [], []
-        for p in geo['ports']:
-            cold += self.gap_port(p, metal) if p.get('gap') else self.wall_port(p, metal)
-        self.metal = metal
+    def __init__(self, geo, fmax, level='fast'):
+        h, er, vias, ports = geo['h'], geo['er'].real, geo['vias'], geo['ports']
+        self.z = z = np.append(0, np.cumsum(h))
+        self.h, self.N, self.q = z[-1], len(h), LEVELS[level]
+        air = np.concatenate([[1], er, [1]])
+        self.lams = lams = C0 / fmax / np.sqrt((air[1:] + air[:-1]) / 2)  # at every interface
+        self.lam = lams.min()
+        self.board = region([geo['board']], self.h, self.lam / 5)
+        used = {i for i, p in geo['metal'].items() if len(p)}
+        used |= {v[k] for v in vias for k in ('from', 'to')}
+        used |= {p[k] for p in ports for k in ('from', 'to', 'layer') if k in p}
+        self.used = used = sorted(used)
+        self.next = {i: [j for j in (used[max(k - 1, 0)], used[min(k + 1, len(used) - 1)]) if j != i]
+                     for k, i in enumerate(used)}  # the metal below and above, the nearer one first
+        for i, x in self.next.items():
+            x.sort(key=lambda j: abs(z[i] - z[j]))
+        self.gap = {i: min([abs(z[i] - z[j]) for j in self.next[i]], default=self.h) for i in used}
+        self.metal = metal = {i: region(geo['metal'].get(i) or [], self.gap[i], self.q * lams[i] / 10) for i in used}
+        self.cuts, self.rects, self.near = ({i: [] for i in used} for _ in range(3))
+        self.walls, self.gaps, self.posts = [], [], {i: [] for i in used}
+        self.barrels(vias)
+        self.vias = len(self.walls)
+        self.names, self.order = [], []
+        ground = {i: [] for i in used}           # places on the reference side of the ports
+        driven = {i: [] for i in used}
+        for p in ports:
+            (self.gap_port if p.get('gap') else self.wall_port)(p, ground, driven)
+        self.sort(ground, driven)
         # rows of triangles along the edges: a tenth of the narrowest strip or slot
-        fine = min([0.1 * narrowest(m, h * SIZES) for m in metal]
-                   + [0.12 * narrowest(grown(grown(m, h), -h).difference(m), h * SIZES) for m in metal])
-        self.strip = max(min(fine, self.STRIP * h) * self.q, 2e-6)
-        # large plates beside a port in one plane: ground, where little happens
-        plates = pieces(grown(grown(metal[0], -lam / 20), lam / 20))
-        self.cold = unary_union([z for z in plates if any(z.distance(c) < 1e-6 for c in cold)])
-        self.hot = metal[0].difference(self.cold) if metal[0].difference(self.cold).area > 0 else metal[0]
-        self.bare = self.board.difference(metal[0].intersection(metal[1]))
-        self.images = 1                          # of a charge in the faces of the board, integrated exactly (board.Kernels)
-        if h < self.q * lam / self.THIN[0] and not metal[1].is_empty:
-            self.top, self.bottom = self.both()
-            # each image is e^2 times the one before: those down to 1 % of the charge, or up to 0.3 triangles away
-            e = np.clip((er - 1) / (er + 1), 0.1, 0.99)
-            self.images = int(np.ceil(min(np.log(0.01) / np.log(e), 0.3 * self.q * lam / self.TOP[1] / h) / 2))
-        else:
-            self.top = self.sheet(0)
-            self.bottom = None if metal[1].is_empty else self.sheet(1)
+        fine = {}
+        for i, m in metal.items():
+            d = self.gap[i]
+            fine[i] = min(0.1 * narrowest(m, d * SIZES), 0.12 * narrowest(grown(grown(m, d), -d).difference(m), d * SIZES))
+        self.strip = {i: max(min(min(fine[j] for j in (i, *self.next[i])), self.STRIP * self.gap[i]) * self.q, 2e-6)
+                      for i in used}
+        full = [i for i in used if not metal[i].is_empty]
+        self.bare = self.board
+        if 0 in full and self.N in full:         # else a layer has metal on one side only
+            covered = metal[full[0]]
+            for i in full[1:]:
+                covered = covered.intersection(metal[i])
+            self.bare = self.board.difference(covered)
+        groups = [[i] for i in full[:1]]         # sheets close to each other
+        for i, j in zip(full[:-1], full[1:]):
+            if z[j] - z[i] < self.q * self.lam / self.THIN[0]:
+                groups[-1].append(j)
+            else:
+                groups.append([j])
+        self.sheets = {i: p for g in reversed(groups) for i, p in (self.together(g[::-1]) if len(g) > 1 else
+                                                                 {g[0]: self.sheet(g[0])}).items()}
+        # images of a charge that are integrated exactly although there are many: up to 0.3 triangles away
+        self.far = 0.3 * self.q * self.lam / self.TOP[1] if len(groups) < len(full) else 0.0
 
-    def wall_port(self, p, metal):
-        """A port from the ground up to the metal on top, at the end or across a line."""
+    @property
+    def top(self):
+        return self.sheets.get(self.N)
+
+    @property
+    def bottom(self):
+        return self.sheets.get(0)
+
+    def barrels(self, vias):
+        """Vias: polygons that are metal on every interface with metal which they reach, walls in between."""
+        found = {}
+        for v in vias:
+            key = round(v['x'] / SNAP), round(v['y'] / SNAP), round(v['r'] / SNAP), int(v.get('n', 8))
+            lo, hi = sorted((v['from'], v['to']))
+            if lo == hi:
+                raise ValueError('a via at x = %g, y = %g begins and ends on the same interface' % (v['x'], v['y']))
+            on = [i for i in self.used if lo <= i <= hi]
+            found.setdefault(key, set()).update(zip(on[:-1], on[1:]))
+        for (x, y, r, n), steps in found.items():
+            a = barrel(x * SNAP, y * SNAP, r * SNAP, n)
+            ends = list(zip(a, np.roll(a, -1, 0)))
+            first = {}
+            for i in sorted({i for s in steps for i in s}):
+                first[i] = len(self.cuts[i])
+                self.cuts[i] += [(p, q, (p[1] - q[1], q[0] - p[0])) for p, q in ends]
+                self.posts[i].append(Polygon(a))
+            for lo, hi in sorted(steps):
+                self.walls += [Wall(lo, hi, (first[lo] + k, first[hi] + k)) for k in range(n)]
+        for i, p in self.posts.items():
+            if p:
+                self.metal[i] = unary_union([self.metal[i], *p])
+
+    def sort(self, ground, driven):
+        """Hot and cold metal. Cold is a plate that a port refers to, or that vias connect with such a plate, or that covers
+        most of the board and is not driven."""
+        self.hot = {}
+        plates = {i: pieces(grown(grown(m, -self.lams[i] / 20), self.lams[i] / 20)) for i, m in self.metal.items()}
+        touch = lambda z, places: any(z.distance(c) < 1e-6 for c in places)
+        cold = {i: [touch(z, ground[i]) for z in p] for i, p in plates.items()}
+        if self.N == 1 and not driven.get(0):        # what is on the bottom of a single layer is taken as ground
+            plates[0], cold[0] = [self.metal[0]] if 0 in self.metal else [], [True]
+        else:
+            fed = {i: unary_union([z for z in pieces(m) if touch(z, driven[i])]) for i, m in self.metal.items()}
+            for i, p in plates.items():
+                fed[i] = [not c and z.intersects(fed[i]) for c, z in zip(cold[i], p)]
+                cold[i] = [c or (z.area > 0.6 * self.board.area and not d) for c, z, d in zip(cold[i], p, fed[i])]
+            links = {}                           # vias: what they touch
+            for i, q in self.posts.items():
+                for a in q:
+                    links.setdefault(a.wkb, []).extend((i, k) for k, z in enumerate(plates[i]) if z.intersects(a))
+            for _ in range(len(self.used)):
+                for l in links.values():
+                    if any(cold[i][k] for i, k in l):
+                        for i, k in l:
+                            cold[i][k] = not fed[i][k]
+        self.cold = {}
+        for i, m in self.metal.items():
+            self.cold[i] = unary_union([z for z, c in zip(plates.get(i, []), cold.get(i, [])) if c])
+            hot = m.difference(self.cold[i])
+            if self.N > 1:                       # not the corners of plates and what is only a via
+                hot = unary_union([z for z in self.wide(i, hot) if z.area > 0.1 * self.gap[i] ** 2])
+            self.hot[i] = hot
+        if self.N == 1 and not driven.get(0) and 1 in self.hot and self.hot[1].area == 0:
+            self.hot[1] = self.metal[1]
+        self.slots = {i: unary_union(self.openings(i)) for i in self.metal}
+        self.all_hot = unary_union(list(self.hot.values()))
+        if self.all_hot.is_empty:
+            self.all_hot = unary_union(list(self.metal.values()))
+
+    def openings(self, i):
+        """Slots and notches in the plates of ground on interface i, but not the holes around vias."""
+        lam, m = self.lams[i], self.cold[i]
+        if m.is_empty:
+            return []
+        gaps = grown(grown(m, lam / self.SLOT[0]), -lam / self.SLOT[0]).difference(grown(m, 1e-6))
+        return [z for z in pieces(grown(gaps.difference(self.metal[i]), 1.1e-6))
+                if np.hypot(*(np.subtract(z.bounds[2:], z.bounds[:2]))) > lam / self.SLOT[1]]
+
+    def crossing(self, k, j):
+        """Edges of slots where hot metal of the interface below or above crosses them; k, j: the two interfaces."""
+        found = []
+        for a, b in ((k, j), (j, k)):
+            slots, h = self.slots[a], abs(self.z[k] - self.z[j])
+            if not slots.is_empty and not self.hot[b].is_empty:
+                found.append(slots.boundary.intersection(grown(self.hot[b], h / 2)))
+        return unary_union(found)
+
+    def wide(self, i, m):
+        """The polygons of the metal m on interface i that are more than the inside of a via."""
+        posts = unary_union(self.posts[i])
+        return [z for z in pieces(m) if z.area > 1.05 * z.intersection(posts).area]
+
+    def wall_port(self, p, ground, driven):
+        """A port from the ground on one interface to the metal on another, at the end or across a line."""
         name, w = p.get('name', str(len(self.order) + 1)), float(p['width'])
-        d, t = port_frame(p, metal[0])
+        lo, hi = p['from'], p['to']
+        if lo == hi:
+            raise ValueError('port %s: it begins and ends on the same interface' % name)
+        d, t = port_frame(p, self.metal[hi])
         r = np.asarray(p['ref'], float)
         a, b = np.round((r - t * w / 2) / SNAP) * SNAP, np.round((r + t * w / 2) / SNAP) * SNAP
-        for k, sheet in enumerate(('top', 'bottom')):
+        for i in self.used:
+            if min(lo, hi) < i < max(lo, hi) and self.metal[i].intersects(LineString([a, b])):
+                raise ValueError('port %s: there is metal on interface %d in between' % (name, i))
+        at = {}
+        for i in (hi, lo):
             for s in (-d, d):                    # the side with the metal
-                if metal[k].contains(shapely.Point(r + s * 0.02 * w)):
+                if self.metal[i].contains(shapely.Point(r + s * 0.02 * w)):
                     break
             else:
-                raise ValueError('port %s: no metal on the %s of the board there' % (name, sheet))
+                face = {0: 'the bottom', self.N: 'the top'}.get(i, 'interface %d' % i)
+                raise ValueError('port %s: no metal on %s of the board there' % (name, face))
             rect = Polygon([a, b, b + s * w, a + s * w])
-            metal[k] = shapely.snap(metal[k], MultiPoint([a, b]), 20 * SNAP)
-            self.cuts[k].append((a, b, tuple(s)))
-            self.rects[k].append(rect.exterior)
-        self.near.append((LineString([a, b]), w, w / 3))
+            self.metal[i] = shapely.snap(self.metal[i], MultiPoint([a, b]), 20 * SNAP)
+            at[i] = len(self.cuts[i])
+            self.cuts[i].append((a, b, tuple(s)))
+            self.rects[i].append(rect.exterior)
+        line = LineString([a, b])
+        self.near[hi].append((line, w))
+        self.near[lo].append((line, w / 3))
+        ground[lo].append(shapely.Point(r))
+        driven[hi].append(shapely.Point(r))
         self.names.append(name)
-        self.order.append(('wall', len(self.cuts[0]) - 1))
-        return []
+        self.order.append(('wall', len(self.walls) - self.vias))
+        sign = -1 if (lo > hi) != bool(p.get('invert')) else 1
+        self.walls.append(Wall(min(lo, hi), max(lo, hi), (at[min(lo, hi)], at[max(lo, hi)]), sign))
 
-    def gap_port(self, p, metal):
-        """A port across a gap in the metal of one face."""
+    def gap_port(self, p, ground, driven):
+        """A port across a gap in the metal of one interface."""
         name, w, g = p.get('name', str(len(self.order) + 1)), float(p['width']), float(p['gap'])
-        k = {'top': 0, 'bottom': 1}[p.get('layer', 'top')]
+        k, metal = p['layer'], self.metal
         d = np.asarray(p['dir'], float)
         d = d / np.linalg.norm(d)
         t, r = np.array([-d[1], d[0]]), np.asarray(p['ref'], float)
@@ -303,62 +461,136 @@ class Layout:
         metal[k] = unary_union([shapely.snap(metal[k], MultiPoint(c), 20 * SNAP), rect])
         self.rects[k].append(rect.exterior)
         self.gaps.append((k, rect, d, g))
-        self.near.append((rect, 0.75 * max(w, g), 0.75 * max(w, g)))
+        for i in (k, *self.next[k]):
+            self.near[i].append((rect, 0.75 * max(w, g)))
+        ground[k].append(LineString(c[:2]))
+        driven[k].append(LineString(c[2:]))
         self.names.append(name)
         self.order.append(('gap', len(self.gaps) - 1))
-        return [LineString(c[:2])] if k == 0 else []
 
     def inset(self, m, widths):
         """Lines at these distances from the edges of m, where m is wider than four times the distance."""
         return [r for d in widths for r in rings(grown(grown(m, -2 * d), d))]
 
     def sheet(self, k):
-        lines, size, rows = self.plan(k)
-        v, t = triangulate(self.metal[k], lines, size, [Polygon(a).exterior for a in self.vias])
-        return Part(v, t, cuts=self.cuts[k], rows=[(self.metal[k], rows)])
+        """Part with the metal on interface k."""
+        lines, size, edges, around = self.plan(k)
+        v, t = triangulate(self.metal[k], lines, size, around, self.N > 1)
+        return Part(v, t, cuts=self.cuts[k], rows=edges)
 
-    def both(self):
-        """Top and bottom from one mesh, with the same triangles where both have metal. On a board much thinner than its
-        triangles the currents of the two faces nearly cancel. Different triangles leave a rest that stores more energy than
-        the field in the board: the resonance of a patch would come out percents too low."""
-        (l0, s0, r0), (l1, s1, r1) = self.plan(0), self.plan(1, True)
-        top = self.metal[0]
-        shapely.prepare(top)
-        size = lambda p: self.THIN[1] * np.minimum(s0(p) + shapely.distance(top, shapely.points(p)), s1(p))
-        v, t = triangulate(unary_union(self.metal), [r for m in self.metal for r in rings(m)] + l0 + l1, size,
-                           [Polygon(a).exterior for a in self.vias])
+    def together(self, group):
+        """{interface: Part} for sheets that are much closer to each other than their triangles are long, from one mesh: the
+        same triangles wherever they have metal. The currents of the two sheets nearly cancel. Different triangles leave a
+        rest that stores more energy than the field between them: the resonance of a patch would come out percents too low."""
+        plans = [self.plan(k, group) for k in group]
+        sizes = []
+        for k, (_, size, _, _) in zip(group, plans):
+            m = self.metal[k]
+            shapely.prepare(m)
+            sizes.append(size if self.hot[k].is_empty else
+                         lambda p, m=m, size=size: size(p) + shapely.distance(m, shapely.points(p)))
+        near = least(*sizes)
+        v, t = triangulate(unary_union([self.metal[k] for k in group]),
+                           [r for k in group for r in rings(self.metal[k])] + [x for p in plans for x in p[0]],
+                           lambda p: self.THIN[1] * near(p), [x for p in plans for x in p[3]], self.N > 1)
         c = v[t].mean(1)
-        return [Part(v, t[shapely.contains_xy(m, *c.T)], cuts=self.cuts[k], rows=[(m, r)])
-                for k, (m, r) in enumerate(zip(self.metal, (r0, r1)))]
+        return {k: Part(v, t[shapely.contains_xy(self.metal[k], *c.T)], cuts=self.cuts[k], rows=p[2])
+                for k, p in zip(group, plans)}
 
-    def plan(self, k, shared=False):
-        """Lines and sizes of the mesh of one sheet and the width of its rows along the edges. shared: for the ground in one
-        mesh with the metal on top, which has lines along its edges already."""
-        m, h, lam, q, d1 = self.metal[k], self.h, self.lam, self.q, self.strip
-        widths = [r * d1 for r in self.ROWS]
-        size = [grow(x[1 + k] * q, x[0], 0.5, 1.0) for x in self.near]
-        if k == 0:
-            lines = self.inset(m, widths)
-            size += [grow(q * lam / self.TOP[0], unary_union(rings(self.hot)), self.TOP[3],
-                          q * lam / (self.TOP[1] if self.cold.is_empty else self.TOP[2]))]
-            rows = d1
-        else:                                    # lines below the edges of the metal on top
+    def plan(self, k, group=()):
+        """For the mesh of the metal on interface k: lines, function with the size of the triangles, rows along the edges (see
+        Part.sharpen), lines around vias. group: interfaces that share the mesh, they have lines along their edges already."""
+        m, h, lam, q, d1 = self.metal[k], self.gap[k], self.lams[k], self.q, self.strip[k]
+        size = [grow(s * q, x, 0.5, 1.0) for x, s in self.near[k]]
+        sheet = m if self.N == 1 else unary_union(self.wide(k, m))
+        if self.hot[k].is_empty:
             rows = max(d1, min(0.1 * h, narrowest(m, h * SIZES) / 10) * q)
-            inner = grown(grown(m, -2 * rows), rows)
-            top = grown(grown(self.metal[0], h / 8), -h / 8)
-            top = grown(grown(top, -h / 8), h / 8).union(self.metal[0].difference(grown(top, h / 8)))
+            inner = grown(grown(sheet, -2 * rows), rows)
             lines = rings(inner)
-            for d in (0, 0.625 * h) if shared else (0, 0.625 * h, -0.375 * h):
-                lines += rings(grown(top, d).intersection(inner))
-            size += [grow(q * lam / self.GROUND[0], unary_union(rings(self.hot)), self.GROUND[2], q * lam / self.GROUND[1])]
-        return lines + self.rects[k], least(*size), rows
+            largest = q * lam / self.GROUND[1]
+        else:
+            rows, widths = d1, [r * d1 for r in self.ROWS]
+            lines = self.inset(sheet, widths)
+            inner = grown(grown(sheet, -2 * widths[-1] - h), widths[-1] + h / 2)
+            largest = q * lam / (self.TOP[1] if self.cold[k].is_empty else self.TOP[2])
+            size += [grow(q * lam / self.TOP[0], unary_union(rings(self.hot[k])), self.TOP[3], largest)]
+        edges = [(m, rows)]
+        slots = self.slots[k]
+        if self.hot[k].is_empty and not slots.is_empty:  # the current is as strong there as at the edges of lines
+            lines = [x for r in lines for x in _parts(LineString(r.coords).difference(grown(slots, 2 * rows)))]
+            lines += [x for r in self.ROWS for z in rings(grown(slots, r * d1))
+                      for x in _parts(LineString(z.coords).intersection(sheet))]
+            size.append(grow(q * lam / self.TOP[0], unary_union(rings(slots)), self.TOP[3], largest))
+            inner = inner.difference(grown(slots, 1.5 * self.ROWS[-1] * d1))
+            edges = [(m.union(slots), rows), (self.board.envelope.buffer(1).difference(slots), d1)]
+        done = None
+        for j in self.next[k]:                   # lines at the edges of the hot metal above and below
+            hot, h = self.hot[j], abs(self.z[j] - self.z[k])
+            cross = self.crossing(k, j)
+            if not cross.is_empty:               # the current turns there within the distance of the two sheets
+                size.append(grow(q * self.CROSS[0] * h, cross, self.CROSS[1], largest))
+            if hot.is_empty or m.is_empty:
+                continue
+            if self.N == 1:
+                hot = self.metal[j]
+            top = grown(grown(hot, h / 8), -h / 8)
+            top = grown(grown(top, -h / 8), h / 8).union(hot.difference(grown(top, h / 8)))
+            new = [r for d in ((0, 0.625 * h) if j in group else (0, 0.625 * h, -0.375 * h)) for r in rings(grown(top, d).intersection(inner))]
+            if done is not None and new:         # no slivers between the lines of both
+                new = [x for r in new for x in _parts(LineString(r.coords).difference(done))]
+            lines += new
+            if new:
+                done = unary_union([LineString(r.coords) for r in new]).buffer(0.1 * h)
+            size += [grow(q * lam / self.GROUND[0], unary_union(rings(self.hot[j])), self.GROUND[2], largest)]
+        around = [p.exterior for p in self.posts[k]]
+        if self.N > 1 and around:
+            size += [grow(1.3 * np.sqrt(min(p.area for p in self.posts[k]) / np.pi), unary_union(self.posts[k]), self.VIA[0],
+                          largest)]
+            around += self.webs(k, inner, lines + self.rects[k], largest)
+        if not size or self.hot[k].is_empty and len(size) == len(self.near[k]):
+            size.append(lambda p: np.full(len(p), largest))
+        return lines + self.rects[k], least(*size), edges, around
+
+    def webs(self, k, inner, lines, largest):
+        """Lines around the vias on interface k that let the triangles grow quickly with the distance from them: polygons with
+        VIA[1] times the radius of the last one, the first one joined to the via by spokes where nothing is in the way."""
+        posts, out = self.posts[k], []
+        taken = unary_union([LineString(x.coords) for x in lines]) if lines else Polygon()
+        centre = np.array([p.centroid.coords[0] for p in posts])
+        radius = np.sqrt([p.area / np.pi for p in posts])
+        corners = [np.asarray(p.exterior.coords)[:-1] for p in posts]
+        for p, c in zip(corners, centre):
+            out += [LineString([c, x]) for x in p]
+        ring = [Polygon(c + self.VIA[1] * (p - c)) for p, c in zip(corners, centre)]
+        tree = shapely.STRtree(ring)
+        free = [not taken.intersects(z) and inner.contains(z) and len(tree.query(z, 'intersects')) == 1 for z in ring]
+        for z, p, c, f in zip(ring, corners, centre, free):
+            if f:
+                out += [z.exterior, *(LineString([x, c + self.VIA[1] * (y - c)]) for x, z in zip(p, np.roll(p, 1, 0))
+                                       for y in (x, z))]
+        d, blocked = self.VIA[1] * radius.min(), unary_union([z for z, f in zip(ring, free) if f] or [Polygon()])
+        first = True
+        while d < largest:
+            near = [i for i in range(len(posts)) if not (first and free[i])]
+            disc = unary_union([Polygon(barrel(*centre[i], d * radius[i] / radius.min(), 8)) for i in near])
+            disc = disc.simplify(0.1 * d).intersection(inner)
+            if first:
+                disc = disc.difference(blocked)
+            out += [x for z in pieces(disc) if z.area > d * d for x in rings(z)]
+            d, first = d * self.VIA[1], False
+        return out
 
     def ring(self, lo, hi):
         """The ring for the frequencies from lo to hi."""
         q, h, lam0 = self.q, self.h, 2 * C0 / (lo + hi)
         x0, y0, x1, y1 = self.board.bounds
         width = min(0.19 * lam0, 0.6 * max(x1 - x0, y1 - y0))
-        inner = grow(q * max(self.RING[0] * h, self.lam / self.RING[1]), self.hot, self.RING[2], q * lam0 / self.RING[3])
+        inner = grow(q * max(self.RING[0] * h, self.lam / self.RING[1]), self.all_hot, self.RING[2], q * lam0 / self.RING[3])
         out = min(q * lam0 / self.RING[4], width / 2)
         size = lambda p: np.where(shapely.distance(self.board, shapely.points(p)) < width / 2, inner(p), out)
         return Part(*triangulate(grown(self.board, width).difference(self.board), [], size), open=True)
+
+
+def _parts(x):
+    """The lines that x consists of."""
+    return [z for z in getattr(x, 'geoms', [x]) if z.geom_type == 'LineString' and not z.is_empty]
