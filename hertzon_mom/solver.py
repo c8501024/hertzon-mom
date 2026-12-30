@@ -616,7 +616,7 @@ class _Direct:
 
 
 def _free_memory() -> float:
-    """Available memory in bytes (0 when unknown)."""
+    """Available memory in bytes, 0 when unknown (macOS or Windows without psutil): never a reason to refuse a board."""
     try:
         import psutil
         return float(psutil.virtual_memory().available)

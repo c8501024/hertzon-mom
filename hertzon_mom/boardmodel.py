@@ -117,7 +117,8 @@ class BoardModel:
                 need = 25.0 * N * N              # half of the matrix at four frequencies and its factor
                 if self.copper:                  # and the loss of the currents that face each other
                     need += sum(8.0 * len(p.spots[1]) * (metal - p.T.shape[1]) for p in own)
-                if need > 0.9 * _free_memory():
+                free = _free_memory()
+                if free and need > 0.9 * free:
                     raise MemoryError('%d unknowns need %.1f GB of memory' % (N, need * 1e-9))
                 board = Board(self.geo['h'], self.geo['er'], o.sheets, ring, nodes(lo, hi) if lo else hi, o.walls, o.vias,
                               self.gaps, self.copper, o.bare, o.far, o.skin)

@@ -91,7 +91,7 @@ infinite model.
 ## Installation
 
 ```bash
-pip install -e .            # numpy, scipy, numba, shapely, gmsh<5
+pip install -e .            # numpy, scipy, numba, threadpoolctl, psutil, shapely, gmsh<5
 pip install -e .[gpu]       # optional: CuPy for the GPU LU (CUDA 12)
 pip install -e .[plot,test]
 ```
