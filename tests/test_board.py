@@ -258,3 +258,13 @@ def test_says_where_s_may_be_wrong(monkeypatch):
     monkeypatch.setattr(boardmodel, 'UNSURE', 1e-9)
     m.sweep(f, power=False, warn=said.append)
     assert len(said) == len(r.boards) and said[0].startswith('0.004 to 0.6 GHz: S may be off by')
+
+
+def test_board_is_solved_when_the_free_memory_is_unknown(monkeypatch):
+    model, f = BoardModel(inverted_f(), 4.4, 0.02), np.array([2.4e9])
+    known = model.sweep(f, power=False).s
+    monkeypatch.setattr(boardmodel, '_free_memory', lambda: 0.0)
+    assert np.allclose(model.sweep(f, power=False).s, known, atol=1e-9)
+    monkeypatch.setattr(boardmodel, '_free_memory', lambda: 1.0)
+    with pytest.raises(MemoryError):
+        model.sweep(f, power=False)
