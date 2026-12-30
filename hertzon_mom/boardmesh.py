@@ -5,6 +5,7 @@ ground below the edges of the top metal, resolve this with few unknowns, since a
 as the wavelength allows.
 """
 import os
+import platform
 
 import gmsh
 import numpy as np
@@ -18,6 +19,12 @@ from .mesh import port_frame
 SNAP = 1e-7                                      # m, grid of the geometry
 SIZES = 2.0 ** np.arange(-6, 1.1, 0.5)           # widths of strips and slots to look for, over the thickness of the board
 LEVELS = {'fast': 1.0, 'accurate': 0.6}          # mesh level: factor of all mesh sizes
+
+# gmsh with several threads now and then ends the whole program on Apple Silicon ("OMP: Error #13: Assertion failure at
+# kmp_dispatch.cpp(1298)" or a segmentation fault). The OpenMP library inside its package is that of LLVM 14, whose threads
+# read memory in the wrong order on ARM when they share out a loop (LLVM D139373, fixed in LLVM 16). One thread is safe,
+# gives the same triangles and takes a few hundredths of a second more.
+THREADS = 1 if platform.machine().lower() in ('arm64', 'aarch64') else min(os.cpu_count() or 1, 8)
 
 
 def pieces(p):
@@ -156,7 +163,7 @@ def triangulate(region, lines, size, fixed=(), whole=False, single=()):
     Q = np.concatenate([P, A[own] + w[:, None] * (B - A)[own]])
     # within a program that uses gmsh itself, its model and options stay as they were
     own = not gmsh.isInitialized()
-    options = {'General.Terminal': 0, 'Mesh.Algorithm': 5, 'General.NumThreads': min(os.cpu_count() or 1, 8),
+    options = {'General.Terminal': 0, 'Mesh.Algorithm': 5, 'General.NumThreads': THREADS,
                'Mesh.MeshSizeExtendFromBoundary': 1, 'Mesh.MeshSizeFromPoints': 1, 'Mesh.MeshSizeFromCurvature': 0,
                'Mesh.MeshSizeMin': 0, 'Mesh.MeshSizeMax': 1e22, 'Mesh.MeshSizeFactor': 1, 'Mesh.ElementOrder': 1,
                'Mesh.RecombineAll': 0}

@@ -1,10 +1,14 @@
 """Boards of finite size (BoardModel) against 3D FEM references, conservation laws and line theory."""
+import platform
+
+import gmsh
 import numpy as np
 import pytest
 from shapely.affinity import translate
 from shapely.geometry import Point, box, mapping
 from shapely.ops import unary_union
 
+import hertzon_mom.boardmesh as boardmesh
 import hertzon_mom.boardmodel as boardmodel
 from hertzon_mom import BoardModel, sweep, zc_hj
 from hertzon_mom.board import C0, ETA0, MU0, far_fields
@@ -200,6 +204,22 @@ def test_triangles_follow_the_lines():
     c = P.mean(1)
     inside = (abs(c - [3.5e-3, 3e-3]) < [1.5e-3, 1e-3]).all(1)
     assert area[inside].sum() == pytest.approx(6e-6)
+
+
+def test_threads_of_the_mesher(monkeypatch):
+    """One thread on ARM, where several can stop the program (boardmesh.THREADS); the triangles do not depend on it."""
+    arm = platform.machine().lower() in ('arm64', 'aarch64')
+    assert not arm or boardmesh.THREADS == 1
+    used, real, option = [], gmsh.option.setNumber, 'General.NumThreads'
+    monkeypatch.setattr(gmsh.option, 'setNumber', lambda k, x: (used.append(x) if k == option else None, real(k, x))[1])
+    s = []
+    for n in (1,) if arm else (1, 4):
+        monkeypatch.setattr(boardmesh, 'THREADS', n)
+        s.append(BoardModel(patch(40e-3), 4.4, 0.02, fmax=2.5e9).layout)
+        assert used and set(used) == {n}
+        used.clear()
+    for a, b in zip(s[0].sheets.values(), s[-1].sheets.values()):
+        assert np.array_equal(a.c, b.c)
 
 
 def test_far_fields_of_a_sweep_wherever_the_board_lies():
