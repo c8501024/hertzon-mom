@@ -194,6 +194,12 @@ class BoardSweep:
         th, ph = np.broadcast_arrays(np.asarray(theta, float), np.asarray(phi, float))
         return tuple(E.reshape(th.shape) for E in far_fields(self.sources(k, [port]), th.ravel(), ph.ravel()))
 
+    def magnetic_field(self, k, points, port=0):
+        """H (n, 3) in A/m at the points (n, 3) in m around the board at frequency number k for 1 W offered to a port, z from
+        the lower face of the board. For several ports or waves at all of them: boardnear.magnetic_field(result.sources(), ...)."""
+        from .boardnear import magnetic_field
+        return magnetic_field(self.sources(k, [port]), self.f[k], points)[..., 0]
+
     def antenna_parameters(self, k, port=0, ntheta=91, nphi=73):
         """Pattern over the whole sphere and the usual figures at frequency number k, names as in
         farfield.antenna_parameters."""

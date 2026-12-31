@@ -176,6 +176,7 @@ print(r.f[k], r.balance["radiated"][k, 0], r.balance["copper"][k, 0], r.balance[
 print(r.antenna_parameters(k)["max_gain_dBi"])
 r.currents(k, port=0)                                  # current density on the triangles
 r.far_field(k, theta=np.radians([0, 90]), phi=0.0)     # E_theta, E_phi times the distance for 1 W
+r.magnetic_field(k, [[15e-3, 20e-3, 6.6e-3]])          # H in A/m 5 mm above the board for 1 W
 ```
 
 `python examples/finite_board.py` computes the two antennas of the picture above and compares them with 3D FEM.
@@ -212,6 +213,13 @@ would store more energy than the board: a patch on 0.1 mm came out 1.6 % too low
 **Power balance.** `r.balance` has the parts of the offered power that are radiated, lost in copper, lost in the
 substrate, reflected and passed to other ports. The radiated power comes from the far field of all currents including the
 polarisation of the board, the copper loss from the currents with their growth towards the metal edges.
+
+**Magnetic field around the board.** The currents that radiate, those in the metal and the polarisation of the board, give the
+field at any point outside, with all terms of the near field. It needs no grid in the air and works from the stored sources of
+a sweep. On the axis of a printed loop it agrees with the law of Biot and Savart within 1 %, far away with the far field
+within 2 %. For a power board of 60 × 40 mm with 16 vias at 1 GHz, a 3D FEM with 5 mm elements around the board has the same field
+within 10 % (rms over the board) 20 mm above and below it, where the FEM is smooth. Keep a distance of at least half a
+triangle from the metal.
 
 ### Geometry format
 
@@ -434,6 +442,7 @@ hertzon_mom/
   boardkernels.py  their Green's functions: layers with air on both sides, tables over the distance
   board.py      their solver: matrix, reduced basis, radiated power, losses
   boardfill.py  their matrix fill (numba)
+  boardnear.py  magnetic field around them from the radiating sources
   simd.py       vector types, pointers and atomic counters for numba
   cli.py        command line
 examples/       geometries, FEM reference data, run_examples.py, patch_antenna.py, finite_board.py
