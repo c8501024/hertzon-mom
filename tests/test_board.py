@@ -242,6 +242,20 @@ def test_far_fields_of_a_sweep_wherever_the_board_lies():
     assert abs(np.array(b.far_field(7, th, ph)) - one[:, 7] * phase).max() < 5e-3 * abs(one).max()
 
 
+@pytest.mark.parametrize('f', [np.linspace(30e6, 1e9, 30), np.r_[np.linspace(30e6, 0.9e9, 8), np.linspace(0.92e9, 1e9, 22)],
+                               np.geomspace(30e6, 1e9, 30)], ids=['even', 'most at the top', 'logarithmic'])
+def test_far_fields_of_a_wide_band_where_little_radiates(f):
+    """At 30 MHz the currents of a small antenna nearly cancel. Its far field is right there as well, wherever the frequencies
+    of the sweep lie."""
+    r = BoardModel(inverted_f(), 4.4, 0.02).sweep(f)
+    assert len(r.boards) == 1
+    th, ph = (q.ravel() for q in np.meshgrid(np.radians([0, 60, 90, 130]), np.radians([0, 90, 200]), indexing='ij'))
+    E = np.array(far_fields(r.sources(), th, ph))[..., 0]
+    one = np.array([r.far_field(k, th, ph) for k in range(len(f))]).transpose(1, 0, 2)
+    assert (abs(E - one).max((0, 2)) < 1e-3 * abs(one).max((0, 2))).all()
+    assert abs(one[:, 0]).max() < 1e-3 * abs(one[:, -1]).max()
+
+
 def test_pattern_of_a_patch_goes_on_through_the_horizon():
     """E-plane of the patch on the board of 40 x 40 mm at 2.45 GHz against 3D FEM."""
     r = BoardModel(patch(40e-3), 4.4, 0.02, sigma=5.8e7).sweep([2.45e9])

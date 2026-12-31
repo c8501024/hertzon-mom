@@ -1030,15 +1030,25 @@ class Board:
     def sources(self, k, ports):
         """What radiates at the frequencies k of the sweep for 1 W offered to each of the ports, for far_fields: the
         sources of the vectors of the basis, whose patterns are smooth in frequency. A few nodes serve many
-        frequencies: weights (f, node), shares (f, port, vector). mix (node, fs): for the currents in bare."""
+        frequencies: weights (f, node), shares (f, port, vector). mix (node, fs) and mixed (f, fs): for the currents in bare.
+
+        Far below the resonances the currents of the vectors nearly cancel, what is left radiates with the square of the
+        frequency and drowns in the errors between the nodes. So in a wide band the patterns are divided by the frequency,
+        and one node is close to zero: these errors then fall with the square of the frequency as well."""
         f = self.f[k]
         nodes, at = np.unique(f, return_inverse=True)
         weights = np.eye(len(nodes))[at]
         if len(nodes) > PATTERNS:
-            nodes = f.mean() + np.ptp(f) / 2 * np.cos(np.pi * (np.arange(PATTERNS) + 0.5) / PATTERNS)
+            lo, hi = nodes[0], nodes[-1]
+            wide = int(hi > 1.8 * lo)
+            n = PATTERNS - wide
+            nodes = (lo + hi) / 2 + (hi - lo) / 2 * np.cos(np.pi * (np.arange(n) + 0.5) / n)
+            nodes = np.append(nodes, [lo / 100] * wide)
             weights = np.array([np.prod([(f - b) / (a - b) for b in nodes if b != a], 0) for a in nodes]).T
+            if wide:
+                weights = weights * f[:, None] / nodes
         return dict(self.radiating, f=f, nodes=nodes, weights=weights, shares=self.shares(k)[:, ports],
-                    mix=self.weights(nodes))
+                    mix=self.weights(nodes), mixed=self.weights(f))
 
     # ---- power and far field ----
     @functools.cached_property

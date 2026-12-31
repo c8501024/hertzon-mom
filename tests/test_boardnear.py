@@ -49,6 +49,14 @@ def test_far_away_it_is_the_far_field(geo, f):
     assert np.allclose(two[..., 0] * R * np.exp(2j * np.pi * f / C0 * R), H[:3] / 2) and not two[..., 1].any()
 
 
+def test_the_sources_of_a_wide_sweep_give_what_each_frequency_gives_alone():
+    f, p = np.linspace(30e6, 1e9, 12), np.array([[0, 0.02, 0.01], [0.02, 0.05, 0.003], [0.05, -0.02, -0.02]])
+    r = BoardModel(inverted_f(), 4.4, 0.02).sweep(f)
+    for k in (0, 5, 11):
+        one = r.magnetic_field(k, p)
+        assert np.allclose(magnetic_field(r.sources(), f[k], p)[..., 0], one, rtol=0, atol=1e-6 * abs(one).max())
+
+
 def test_unknown_frequency():
     r = BoardModel(inverted_f(), 4.4, 0.02).sweep([2.4e9])
     with pytest.raises(ValueError, match='frequency'):

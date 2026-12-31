@@ -90,8 +90,9 @@ def elements(src, k, combine=None):
             if src[n][2][i]:
                 for g in GAUSS:
                     put(src[n][0], z[i] + g * layers.h[i], jz=flow[n] * src[n][2][i] * layers.h[i] / 2)
-    if 'bare' in src:
-        x = np.einsum('ndcm,m,cp->ndp', src['bare'][1], src['weights'][k] @ src['mix'], share, optimize=True)
+    if 'bare' in src:                        # sources stored by a version before 0.3.8 have no 'mixed'
+        mix = src['mixed'][k] if 'mixed' in src else src['weights'][k] @ src['mix']
+        x = np.einsum('ndcm,m,cp->ndp', src['bare'][1], mix, share, optimize=True)
         for i in range(N):
             put(src['bare'][0], z[i] + layers.h[i] / 2, x[:, 0] * layers.h[i] / z[-1], x[:, 1] * layers.h[i] / z[-1])
     c, J = upwards(src, layers, f, flat, around, ups, flow)
