@@ -221,6 +221,20 @@ within 2 %. For a power board of 60 × 40 mm with 16 vias at 1 GHz, a 3D FEM wit
 within 10 % (rms over the board) 20 mm above and below it, where the FEM is smooth. Keep a distance of at least half a
 triangle from the metal.
 
+**Boards with all their copper.** The copper of a real board, from a layout program, has thousands of short edges: pads, the
+clearances around vias, thermal reliefs. With `mesh_level="coarse"` the mesh does not follow all of them. It is meant for what
+such a board radiates and for the inductance of its loops, which depend little on them, and not for antennas or filters.
+Notches and holes narrower than 0.5 mm at the ports and 2 mm far from them are closed, but slots stay open however narrow they
+are, and pieces of metal stay apart from each other and from the vias that pass through them. Metal that no port reaches is
+left out if it is short against the wavelength. The triangles are small at the ports and grow with the distance from them.
+`BoardModel.layout.notes` says what was changed, and there are two more steps with larger triangles for boards with more than
+18,000 unknowns or a computer with little memory. A motor controller of 38 × 65 mm with four layers of copper and 18 ports has 17,000
+unknowns and takes 5 minutes and 10 GB for 30 MHz to 1 GHz.
+
+Compared with `fast` for a loop over a plane, 20 × 14 mm on 0.3 mm: the inductance is within 5 % and the largest field within
+0.2 dB. With a slit of 0.3 to 5 mm in the plane below the loop both come out too high: up to 300 MHz the inductance by 6 to 10 %
+and the field by 0.6 to 1.5 dB, at 1 GHz by up to 18 % and 2 dB. The capacitance of a patch is about 5 % too low.
+
 ### Geometry format
 
 Single layer:
@@ -400,7 +414,8 @@ Boards of finite size (`BoardModel`):
   metal, such as a ring, it is right up to 3 MHz and 12 to 18 % too low between 10 and 30 MHz.
 - `BoardSweep.error` estimates the error of S from the iteration and from the matrix in single precision, and the log of a sweep
   says where it is larger than 0.005. It does not contain the error of the mesh.
-- Memory grows with N²: 5,000 unknowns need 0.7 GB, 10,000 need 2.7 GB.
+- Memory grows with N²: 5,000 unknowns need 0.7 GB, 10,000 need 2.7 GB. With the loss in the copper of planes that lie close to
+  each other it is up to a third more.
 
 Infinite model (`Model`):
 
@@ -439,6 +454,7 @@ hertzon_mom/
   io.py         geometry loader, Touchstone writer, one-call sweep
   boardmodel.py BoardModel: boards of finite size, sweep, power balance, currents, far field
   boardmesh.py  their mesh: rows along the metal edges, ring around the board, ports and vias
+  boardcoarse.py  their mesh with large triangles for boards with all the copper of a layout
   boardkernels.py  their Green's functions: layers with air on both sides, tables over the distance
   board.py      their solver: matrix, reduced basis, radiated power, losses
   boardfill.py  their matrix fill (numba)
@@ -450,7 +466,7 @@ tools/          extract_hertzon.py (Hertzon .hzn -> geometry JSON)
 tests/          pytest
 ```
 
-Run the tests with `pytest`. They take about four minutes.
+Run the tests with `pytest`. They take about five minutes.
 
 ## License
 

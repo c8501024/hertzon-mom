@@ -3,5 +3,5 @@ from .solver import Model, rb_sweep, adaptive_sweep, renorm, zc_hj
 from .boardmodel import BoardModel, BoardSweep
 from .io import load_geometry, write_touchstone, sweep
 
-__version__ = "0.3.7"
+__version__ = "0.3.8"
 __all__ = ["Model", "BoardModel", "BoardSweep", "rb_sweep", "adaptive_sweep", "renorm", "zc_hj", "load_geometry", "write_touchstone", "sweep"]
