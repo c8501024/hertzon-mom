@@ -4,7 +4,7 @@ from __future__ import annotations
 import numpy as np
 import shapely
 
-from .kernel import Basis, Kernel, poly
+from .kernel import Basis, poly
 
 SUBS = (6, 10)          # a cut cell is described by 6 x 6 and by 10 x 10 small cells, and extrapolated (error ~ 1 / SUB^2)
 REACH = 2               # cells up to this distance from a cut cell are integrated over the small cells
@@ -127,7 +127,7 @@ class Cells:
         lay = np.array([t[1] for t in thin])
         out = np.zeros((len(rows), nf, nf), complex)
         for sub, weight, W, local in self.fine:
-            small = Kernel(self.d / sub, kernel.heights, [Basis(*t) for t in thin], kernel.k)
+            small = kernel.small(self.d / sub, [Basis(*t) for t in thin])
             n = sub * (REACH + 1)
             F = np.ascontiguousarray(small.table(n, n).transpose(2, 3, 0, 1)) * weight
             _direct(rows, cols, lag, sub, W, F, small.sign, pos, pl, lay, out)

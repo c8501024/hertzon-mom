@@ -92,7 +92,7 @@ infinite model.
 
 `hertzon_mom.photonics` is a third solver, for silicon and silicon nitride waveguides in a cladding. There is no metal: the
 unknowns are the polarisation currents inside the cores (volume integral equation). The cladding is in the Green's function, so
-it needs no mesh, no open boundary and no distance to one.
+it needs no mesh, no open boundary and no distance to one. So are the layers below and above it, such as the substrate and the air.
 
 ![Ring resonator with a radius of 5 um, MoM against 3D FEM](docs/img/photonic_ring.png)
 
@@ -107,6 +107,11 @@ core = Layer(box(0, -0.25, 10, 0.25), -0.11, 0.11, silicon)        # lengths in 
 m = PhotonicModel([core], [Port(0, 0, "-x"), Port(10, 0, "+x")], silica)
 r = m.solve(1.55)                                                  # r.S, r.neff
 S, neff, info = m.sweep([1.50, 1.55, 1.60])
+
+# 2 um of glass over the silicon substrate, air 1 um above the core
+PhotonicModel([core], m.ports, silica, below=[(-2.11, silicon)], above=[(1.11, 1.0)])
+# the same strip lying on the glass, in air: the cladding around the core is the air
+PhotonicModel([Layer(core.shape, 0, 0.22, silicon)], m.ports, 1.0, below=[(0, silica), (-2, silicon)])
 ```
 
 - **Mesh:** square cells of about a quarter of the wavelength in the core with quadratic functions, and two or three polynomials
@@ -116,6 +121,8 @@ S, neff, info = m.sweep([1.50, 1.55, 1.60])
 - **Solver:** recursive skeletonisation, a direct solver, as preconditioner of GMRES: 4 to 10 steps, also on a resonance.
 - **Sweep:** all wavelengths are solved in one space of 100 to 300 vectors. The matrix is computed at 4 to 9 frequencies. The sweep
   ends when new vectors change no S-parameter by more than 0.001. On a resonance of 0.1 nm it is within 0.001 of a direct solution.
+- **Layers** outside the cladding reflect light back to the cores and take the light that leaks into the substrate. The imaginary part of
+  the propagation constant is that leakage.
 - `guide_modes` gives the effective indices of a cross-section alone.
 
 Silicon, 220 nm high, in silica at 1550 nm, on 4 cores. FEM and FDTD (MEEP) are the values of Hertzon's `docs/PHOTONICS.md`:
@@ -142,7 +149,21 @@ The resonances of a ring move up with finer meshes in both methods, towards abou
 The times were measured on different machines of the same kind, so they show the order of magnitude. `validation/photonics` has the
 scripts.
 
-**Limits:** one cladding everywhere (no substrate, no air above the chip), vertical side walls, waveguides along x or y at the ports,
+Substrate and air (`validation/photonics/layers.py`), strip of 500 nm x 220 nm against the 2D mode solver femwell and the 3D FEM:
+
+| | MoM | Reference |
+|---|---|---|
+| Leakage, in glass, substrate 0.5 µm below the core | 28.4 dB/cm | 28.5 dB/cm |
+| Leakage, on glass in air, substrate 0.5 µm below | 38.5 dB/cm | 38.5 dB/cm |
+| Leakage, on glass in air, substrate 1 µm below | 0.014 dB/cm | 0.013 dB/cm |
+| Index, on glass in air | 2.3851 | 2.3864 |
+| Bend, radius 1 µm, in glass, substrate 0.5 µm below | 0.446 dB | 0.455 dB |
+| Bend, radius 1 µm, on glass in air | 0.157 dB | 0.160 dB |
+
+A substrate or air at a distance costs about 15 % more time. A strip that touches the air or the glass needs about twice the unknowns and three to
+six times the time.
+
+**Limits:** the cores lie in one cladding between flat layers (a core cannot cross an interface), vertical side walls, waveguides along x or y at the ports,
 no far field and no field plots. A rib with its slab works but is slow, because the slab is filled with cells.
 
 ## Installation

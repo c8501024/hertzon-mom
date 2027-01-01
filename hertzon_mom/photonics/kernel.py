@@ -157,6 +157,7 @@ class Kernel:
 
     def __init__(self, d, heights, funcs, k):
         self.d, self.k, self.heights, self.funcs = d, float(k), [tuple(h) for h in heights], list(funcs)
+        self.mirror = None                      # heights of the sources when they are mirrored at an interface
         self.jobs, self.terms = {}, []          # correlations over the height to integrate; (a, b, kind, job)
         for a, A in enumerate(self.funcs):
             for b, B in enumerate(self.funcs[a:], a):
@@ -171,6 +172,18 @@ class Kernel:
         self.ends = sorted(ends | {0.0})
         self.degree = 2 * max(max(f.px, f.py) for f in self.funcs) + 2
 
+    def small(self, d, funcs):
+        """The same for a grid of pitch d and other functions."""
+        return Kernel(d, self.heights, funcs, self.k)
+
+    def reflected(self, M, N):
+        """What layers above and below the cladding add to table(M, N); see stack.LayeredKernel."""
+        return 0.0
+
+    def floor(self, limit):
+        """Guided modes have a larger wave number than this. LIMIT: the wave number in the cores."""
+        return self.k
+
     def _weights(self, cuts, n):
         """Gauss points over the height between the cuts and the correlations at them, folded to positive heights."""
         z, w = (np.concatenate(v) for v in zip(*[_gauss(a, b, n) for a, b in zip(cuts[:-1], cuts[1:])]))
@@ -179,7 +192,7 @@ class Kernel:
     def _corr(self, z):
         C = np.empty((len(self.jobs), len(z)))
         for (la, pa, lb, pb, deriv), i in self.jobs.items():
-            A, B = self.heights[la], self.heights[lb]
+            A, B = self.heights[la], (self.mirror or self.heights)[lb]
             C[i] = correlation(z, A, pa, B, pb, deriv) + correlation(-z, A, pa, B, pb, deriv)
         return C
 
@@ -279,7 +292,7 @@ class Kernel:
             m = lambda kx, ky: mass(job, X + (kx,), Y + (ky,))       # noqa: E731, B023
             if kind == (2, 2):
                 v = -m(2, 0) - m(0, 2)
-                if A == B:
+                if A == B and not self.mirror:
                     v[0, 0] -= 1
             elif kind[0] == kind[1]:
                 v = k ** 2 * m(0, 0) + (m(2, 0) if kind[0] == 0 else m(0, 2))

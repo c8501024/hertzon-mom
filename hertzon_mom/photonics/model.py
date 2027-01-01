@@ -12,9 +12,10 @@ from shapely.geometry import box
 from shapely.ops import unary_union
 
 from .grid import REACH, Cells
-from .kernel import Kernel, bases
-from .modes import modes_of, step, strip_modes
+from .kernel import bases
+from .modes import kernel_of, modes_of, step, strip_modes
 from .rskel import Skeleton, entries
+from .stack import NEAR
 from .sweep import C0, Band, solve_band
 
 
@@ -56,29 +57,40 @@ def _cell(lam, index):
     return lam / max(abs(_index(n, lam)) for n in index) / 3.9
 
 
-def guide_modes(intervals, heights, index, cladding, wavelength, count=1, polarisation=None, cell=None, order=2):
+def guide_modes(intervals, heights, index, cladding, wavelength, count=1, polarisation=None, cell=None, order=2, below=None,
+                above=None):
     """The COUNT modes with the largest index of a straight waveguide.
 
     intervals: [(from, to), ...] across the guide for every layer; heights: (z0, z1) of every layer; index: of the cores, one
-    or one per layer. polarisation: 'TE' or 'TM' for a single layer, which is faster; None finds both."""
+    or one per layer. polarisation: 'TE' or 'TM' for a single layer, which is faster; None finds both. below, above: the layers
+    outside the cladding, as for PhotonicModel."""
     n = [_index(v, wavelength) for v in (index if isinstance(index, (list, tuple)) else [index] * len(heights))]
     funcs = bases(heights, (0, 1, 2), polarisation if len(heights) == 1 else None, order)
     wall = min(b - a for part in intervals for a, b in part)
     cell = wall / np.ceil(wall / (cell or _cell(wavelength, n)) - 1e-6)          # the grid fits the narrowest core
-    return strip_modes(intervals, heights, n, _index(cladding, wavelength), wavelength, cell, funcs, count)
+    return strip_modes(intervals, heights, n, _index(cladding, wavelength), wavelength, cell, funcs, count, below, above)
 
 
 class PhotonicModel:
     """cell: largest cell of the grid in the plane (um); order: degree of the polynomials in a cell (1 or 2);
     wavelength: the middle of the band, for the sizes that follow from it. rise, absorber, gap: lengths of the parts of the
-    continued guides that launch and absorb the light. polarisation: 'TE' or 'TM' (one layer, symmetric about its middle) or None for both together."""
+    continued guides that launch and absorb the light. polarisation: 'TE' or 'TM' (one layer, symmetric about its middle) or None for both
+    together; 'auto' takes TE for one layer, and both for several or next to a layer outside the cladding.
+    below, above: what lies outside the cladding, [(z where the layer begins, index), ...] ordered outwards, such as
+    below=[(-2.11, silicon)] for a substrate and above=[(1.0, 1.0)] for air. The cores must lie in the cladding, but may
+    touch these layers: a strip on glass in air has cladding=1.0 and below=[(0, silica), (-2, silicon)]."""
 
-    def __init__(self, layers, ports, cladding, cell=None, order=2, heights=(0, 1, 2), polarisation="TE", absorber=4.0,
-                 rise=None, gap=0.3, wavelength=1.55):
+    def __init__(self, layers, ports, cladding, cell=None, order=2, heights=(0, 1, 2), polarisation="auto", absorber=4.0,
+                 rise=None, gap=0.3, wavelength=1.55, below=None, above=None):
         self.layers, self.ports, self.cladding = list(layers), list(ports), cladding
+        self.below, self.above = list(below or []), list(above or [])
+        self.zs = [(la.z0, la.z1) for la in self.layers]
+        close = [min(la.z0 for la in self.layers) - v[0][0] for v in (self.below,) if v]
+        close += [v[0][0] - max(la.z1 for la in self.layers) for v in (self.above,) if v]
         if len(self.layers) > 1:
             polarisation = None
-        self.zs = [(la.z0, la.z1) for la in self.layers]
+        elif polarisation == "auto":             # layers at a distance do not mix the two
+            polarisation = None if min(close, default=np.inf) < NEAR else "TE"
         self.funcs = bases(self.zs, heights, polarisation, order)
         self.nf = len(self.funcs)
         self.layer = np.array([f.layer for f in self.funcs])
@@ -115,8 +127,8 @@ class PhotonicModel:
             slow = np.inf
             for parts, count in walls:
                 cuts = [[(lo, hi) for j, lo, hi in parts if j == i] for i in range(len(shapes))]
-                for m in strip_modes(cuts, self.zs, idx, n_clad, lam, cell, self.funcs, count):
-                    slow = min(slow, m.beta.real - 2 * np.pi / lam * n_clad)
+                for m in strip_modes(cuts, self.zs, idx, n_clad, lam, cell, self.funcs, count, self.below, self.above):
+                    slow = min(slow, m.beta.real - kernel_of(cell, self.zs, self.funcs, lam, n_clad, self.below, self.above).floor(2 * np.pi / lam * max(idx)))
             self.rise = 14 / slow
         length = self.gap + self.rise + self.absorb
         full = [[s] for s in shapes]
@@ -164,19 +176,25 @@ class PhotonicModel:
         """Largest extinction of the absorbing ends: 2 x 50 dB over their length."""
         return 4 * 11.5 * lam / (2 * np.pi * self.absorb)
 
-    def prepare(self, lam, near=True):
-        """The kernel at one wavelength, and with NEAR the integrals at the walls."""
+    def prepare(self, lam, near=True, kernel=True):
+        """The kernel at one wavelength, and with NEAR the integrals at the walls. Without KERNEL only what the ports need."""
         t0 = time.perf_counter()
         n_clad, root, plain = self.materials(lam)
         k0 = 2 * np.pi / lam
-        ker = Kernel(self.d, self.zs, self.funcs, k0 * n_clad)
-        K = ker.table(*(max(n, REACH + 1) for n in self.shape))
+        ker = kernel_of(self.d, self.zs, self.funcs, lam, n_clad, self.below, self.above)
+        if not kernel:
+            return dict(lam=lam, k0=k0, nb=n_clad, root=root, plain=plain, kernel=ker)
+        size = [max(n, REACH + 1) for n in self.shape]
+        K = ker.table(*size)
+        rest = ker.reflected(*size)
         K = np.ascontiguousarray(K.transpose(2, 3, 0, 1).astype(np.complex64))
         t1 = time.perf_counter()
         sys = dict(lam=lam, k0=k0, nb=n_clad, root=root, plain=plain, kernel=ker, K=K)
         if near:
             self.cells.correct(ker, K)
             sys["near"] = self.cells.near.astype(np.complex64)
+        if self.below or self.above:             # smooth, so that it needs no correction at the walls
+            K += rest.transpose(2, 3, 0, 1)
         sys["times"] = [t1 - t0, time.perf_counter() - t1]
         return sys
 

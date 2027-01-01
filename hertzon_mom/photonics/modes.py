@@ -17,6 +17,7 @@ from shapely.ops import unary_union
 
 from .grid import REACH, Cells
 from .kernel import Kernel
+from .stack import LayeredKernel, Side
 
 
 def step(t, beta):
@@ -44,10 +45,16 @@ class _Strip(Cells):
         super().__init__(shapes, 0.0, lo, d, 1, max(1, int(np.ceil((hi - lo) / d - 1e-6))), funcs)
 
 
-def strip_modes(intervals, heights, index, cladding, wavelength, cell, funcs, count=1):
+def kernel_of(d, heights, funcs, lam, n_clad, below=None, above=None):
+    """The kernel at the wavelength LAM for the lists of layers BELOW and ABOVE the cladding."""
+    if below or above:
+        return LayeredKernel(d, heights, funcs, 2 * np.pi / lam, n_clad, Side.of(below, lam), Side.of(above, lam))
+    return Kernel(d, heights, funcs, 2 * np.pi / lam * n_clad)
+
+
+def strip_modes(intervals, heights, index, cladding, wavelength, cell, funcs, count=1, below=None, above=None):
     """The COUNT modes of a straight guide: INTERVALS [(lo, hi), ...] across it for every layer of HEIGHTS and INDEX."""
-    k = 2 * np.pi / wavelength * np.real(cladding)
-    kernel = Kernel(cell, heights, funcs, k)
+    kernel = kernel_of(cell, heights, funcs, wavelength, np.real(cladding), below, above)
     cells = _Strip(intervals, cell, funcs)
     root = np.sqrt((np.asarray(index, complex) / np.real(cladding)) ** 2 - 1)
     return modes_of(kernel, 0, cells, np.tile(root, (len(cells.ij), 1)), count, np.max(np.real(index)) / np.real(cladding))[1]
@@ -55,11 +62,12 @@ def strip_modes(intervals, heights, index, cladding, wavelength, cell, funcs, co
 
 def modes_of(kernel, axis, cells, roots, count, n_max):
     """(Line, modes), with the line long enough for the mode that reaches farthest into the cladding."""
-    length = 50 / kernel.k
+    sharp = isinstance(kernel, LayeredKernel)                   # the loss into a substrate needs a longer sum
+    length = (70 if sharp else 50) / kernel.k
     while True:
-        line = Line(kernel, axis, cells, roots, length)
+        line = Line(kernel, axis, cells, roots, length, 20.0 if sharp else 12.0)
         modes = line.modes(count, n_max)
-        need = 34 / min(m.beta.real - kernel.k for m in modes)
+        need = (48 if sharp else 34) / min(m.beta.real - kernel.floor(n_max * kernel.k) for m in modes)
         if need <= 1.02 * length or length > 2000 / kernel.k:
             return line, modes
         length = min(1.05 * need, 2100 / kernel.k)
@@ -68,7 +76,7 @@ def modes_of(kernel, axis, cells, roots, count, n_max):
 class Line:
     """A straight guide along AXIS (0 or 1): CELLS holds one slice of it, ROOTS the roots of the contrast [cell, layer]."""
 
-    def __init__(self, kernel, axis, cells, roots, length):
+    def __init__(self, kernel, axis, cells, roots, length, window=12.0):
         self.kernel, self.axis, self.d = kernel, axis, kernel.d
         M = self.M = int(np.ceil(length / self.d))
         at = cells.ij[:, 1 - axis]
@@ -77,9 +85,10 @@ class Line:
         T = kernel.table(M, nw) if axis == 0 else kernel.table(nw, M)
         self.nc, self.nf = len(at), len(kernel.funcs)
         self.n = self.nc * self.nf
-        self.cut = 1 - step((np.arange(M) / M - 0.15) / 0.85, 12.0)
+        self.cut = 1 - step((np.arange(M) / M - 0.15) / 0.85, window)
         self.R = cells.R[cells.cut]
         self.near = cells.slices(kernel, T[:, :, :REACH + 1, :REACH + 1].transpose(2, 3, 0, 1), axis)
+        T = T + (kernel.reflected(M, nw) if axis == 0 else kernel.reflected(nw, M))
         self.T = T if axis == 0 else T.swapaxes(2, 3)                        # [f, f, along, across]
         self.root = roots[:, [f.layer for f in kernel.funcs]]
         self.along, self.across = kernel.sign[axis], kernel.sign[1 - axis]   # parities
@@ -119,7 +128,7 @@ class Line:
                                    subset_by_index=[0, min(count, self.n) - 1])
             return known[b]
 
-        lo, hi = k * 1.002, k * n_max
+        lo, hi = self.kernel.floor(k * n_max) * 1.002, k * n_max
         found = int(np.sum((eig(lo) < 0) & (eig(hi) > 0)))
         if found < count:
             raise ValueError(f"The waveguide has only {found} guided mode(s), {count} requested")

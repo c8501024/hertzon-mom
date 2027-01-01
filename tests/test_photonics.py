@@ -116,6 +116,58 @@ def test_grating_against_fem():
     assert abs(r.S[1, 0]) == pytest.approx(0.910, abs=0.01)
 
 
+def test_reflection_of_a_mirror():
+    """Layers with a huge index act like image charges, which the kernel computes in another way; also with a second interface."""
+    from hertzon_mom.photonics import stack
+    h, k0 = [(-.11, .11)], 2 * np.pi / 1.55
+    funcs = bases(h, (0, 1, 2), None, 2)
+    for z, name in ((-.5, "below"), (.6, "above")):
+        ker = stack.LayeredKernel(.1, h, funcs, k0, 1.444, **{name: stack.Side.of([(z, 1e5)], 1.55)})
+        ref = stack._Image(.1, h, funcs, ker.k, z, -1.0).table(12, 30)
+        assert np.abs(ker.reflected(12, 30) - ref).max() < 1e-6 < 1e-3 < np.abs(ref).max()
+
+
+def test_close_interface(monkeypatch):
+    """The same with and without separate image charges."""
+    from hertzon_mom.photonics import stack
+    h, funcs = [(-.11, .11)], bases([(-.11, .11)], (0, 1, 2), None, 2)
+    sides = stack.Side.of([(-.35, silica), (-.9, silicon)], 1.55), stack.Side.of([(1.0, 1.0)], 1.55)
+    with_image = stack.LayeredKernel(.1, h, funcs, 2 * np.pi / 1.55, 1.0, *sides)
+    monkeypatch.setattr(stack, "NEAR", 0.0)
+    without = stack.LayeredKernel(.1, h, funcs, 2 * np.pi / 1.55, 1.0, *sides)
+    assert len(with_image.images) == 1 and not without.images
+    a = with_image.images[0].table(15, 8) + with_image.reflected(15, 8)
+    assert np.abs(a - without.reflected(15, 8)).max() < 1e-6
+
+
+def test_leakage_into_the_substrate():
+    """Strip of 500 nm, 0.5 um above silicon: 28.5 dB/cm with the mode solver femwell and an absorber in the substrate."""
+    strip, core = [[(0, .5)]], [(-.11, .11)]
+    loss = [-8.686e4 * guide_modes(strip, core, 3.4777, 1.444, 1.55, polarisation="TE", below=b, above=[(1.1, 1.0)])[0].beta.imag
+            for b in ([(-.61, 3.4777)], [(-2.11, 3.4777)])]
+    assert loss[0] == pytest.approx(28.5, rel=0.03)
+    assert abs(loss[1]) < 0.02
+
+
+def test_strip_on_glass_in_air():
+    """Index against femwell, and the loss of a bend with a radius of 1 um against FEM (0.160 dB)."""
+    layers, ports = bend(1.0)
+    layers = [Layer(layers[0].shape, 0, .22, 3.4777)]
+    m = PhotonicModel(layers, ports, 1.0, cell=0.125, below=[(0, 1.444), (-2, 3.4777)])
+    r = m.solve(1.55)
+    assert r.neff[0].real == pytest.approx(2.3864, abs=3e-3)
+    assert -20 * np.log10(abs(r.S[1, 0])) == pytest.approx(0.160, abs=0.02)
+    with pytest.raises(ValueError, match="must lie in the cladding"):
+        PhotonicModel(layers, ports, 1.0, below=[(.1, 1.444)])
+
+
+def test_sweep_with_layers():
+    m = PhotonicModel(*bend(1.0), silica, cell=0.17, below=[(-.61, silicon)], above=[(.6, 1.0)])
+    S, _, info = m.sweep([1.5, 1.55, 1.6])
+    assert info["converged"]
+    assert np.abs(S[1] - m.solve(1.55).S).max() < 1e-3
+
+
 def test_factorisation_against_dense():
     m = PhotonicModel(*bend(1.0), silica, cell=0.17, order=1)
     sys = m.prepare(1.55)
