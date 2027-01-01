@@ -154,8 +154,8 @@ Substrate and air (`validation/photonics/layers.py`), strip of 500 nm x 220 nm a
 | | MoM | Reference |
 |---|---|---|
 | Leakage, in glass, substrate 0.5 µm below the core | 28.4 dB/cm | 28.5 dB/cm |
-| Leakage, on glass in air, substrate 0.5 µm below | 38.5 dB/cm | 38.5 dB/cm |
-| Leakage, on glass in air, substrate 1 µm below | 0.014 dB/cm | 0.013 dB/cm |
+| Leakage, on glass in air, substrate 0.5 µm below | 38.6 dB/cm | 38.5 dB/cm |
+| Leakage, on glass in air, substrate 1 µm below | 0.015 dB/cm | 0.013 dB/cm |
 | Index, on glass in air | 2.3851 | 2.3864 |
 | Bend, radius 1 µm, in glass, substrate 0.5 µm below | 0.446 dB | 0.455 dB |
 | Bend, radius 1 µm, on glass in air | 0.157 dB | 0.160 dB |
@@ -164,7 +164,8 @@ A substrate or air at a distance costs about 15 % more time. A strip that touche
 six times the time.
 
 **Limits:** the cores lie in one cladding between flat layers (a core cannot cross an interface), vertical side walls, waveguides along x or y at the ports,
-no far field and no field plots. A rib with its slab works but is slow, because the slab is filled with cells.
+no far field and no field plots. A rib with its slab works but is slow, because the slab is filled with cells. Walls that
+do not follow the grid add a loss of about 1.5 dB/cm, so the small leakage of curved guides cannot be read from S.
 
 ## Installation
 
