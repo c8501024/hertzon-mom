@@ -13,7 +13,8 @@ def main(argv=None):
     p.add_argument('--fmin', type=float, required=True)
     p.add_argument('--fmax', type=float, required=True)
     p.add_argument('--points', type=int, default=201)
-    p.add_argument('--mesh', choices=['fast', 'accurate'], default='fast')
+    p.add_argument('--mesh', choices=['fast', 'accurate', 'coarse'], default='fast',
+                   help='coarse: for boards with an outline and the copper of a whole layout')
     p.add_argument('--device', choices=['auto', 'cpu', 'gpu'], default='auto')
     p.add_argument('--out', default=None, help='Touchstone output (default: GEOMETRY.sNp)')
     a = p.parse_args(argv)

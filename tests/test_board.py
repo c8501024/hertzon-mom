@@ -8,6 +8,7 @@ from shapely.affinity import translate
 from shapely.geometry import Point, box, mapping
 from shapely.ops import unary_union
 
+import hertzon_mom.board as solver
 import hertzon_mom.boardmesh as boardmesh
 import hertzon_mom.boardmodel as boardmodel
 from hertzon_mom import BoardModel, sweep, zc_hj
@@ -240,6 +241,36 @@ def test_far_fields_of_a_sweep_wherever_the_board_lies():
     assert abs(E[..., 0] - one).max() < 1e-3 * abs(one).max()
     phase = np.exp(2j * np.pi * f[7] / C0 * np.sin(th) * (np.cos(ph) * x + np.sin(ph) * y))
     assert abs(np.array(b.far_field(7, th, ph)) - one[:, 7] * phase).max() < 5e-3 * abs(one).max()
+
+
+@pytest.mark.parametrize('f', [np.linspace(30e6, 1e9, 30), np.r_[np.linspace(30e6, 0.9e9, 8), np.linspace(0.92e9, 1e9, 22)],
+                               np.geomspace(30e6, 1e9, 30)], ids=['even', 'most at the top', 'logarithmic'])
+def test_far_fields_of_a_wide_band_where_little_radiates(f):
+    """At 30 MHz the currents of a small antenna nearly cancel. Its far field is right there as well, wherever the frequencies
+    of the sweep lie."""
+    r = BoardModel(inverted_f(), 4.4, 0.02).sweep(f)
+    assert len(r.boards) == 1
+    th, ph = (q.ravel() for q in np.meshgrid(np.radians([0, 60, 90, 130]), np.radians([0, 90, 200]), indexing='ij'))
+    E = np.array(far_fields(r.sources(), th, ph))[..., 0]
+    one = np.array([r.far_field(k, th, ph) for k in range(len(f))]).transpose(1, 0, 2)
+    assert (abs(E - one).max((0, 2)) < 1e-3 * abs(one).max((0, 2))).all()
+    assert abs(one[:, 0]).max() < 1e-3 * abs(one[:, -1]).max()
+
+
+def test_many_frequencies_a_few_at_a_time(monkeypatch):
+    """Every frequency has a matrix of its own in the reduced basis: thousands of them with many ports would not fit into memory together. Small
+    pieces give what one large one gives, also when the directions of a pattern are more than one piece."""
+    f, (t, p) = np.linspace(30e6, 1e9, 130), np.meshgrid(np.linspace(0, np.pi, 7), np.linspace(0, 6, 9), indexing='ij')
+    r, rng, out = BoardModel(line(20e-3), 4.4, 0.02).sweep(f, z0=(50, 20)), np.random.default_rng(1), []
+    n, board = 25, r.boards[0]
+    x = [rng.normal(size=s) + 1j * rng.normal(size=s) for s in ((130, 3), (130, 4), (130, n), (3, n, n), (4, 2, n))]
+    for piece in (1e12, 2e4):
+        monkeypatch.setattr(solver, 'PIECE', piece)
+        out.append([*board.solutions(*x), board.radiated(), *far_fields(r.sources(), t.ravel(), p.ravel())])
+        assert (len(solver.pieces(130, 16 * n ** 2)) == 1) == (32 * len(t.ravel()) * board.x.shape[2] < piece) == (piece > 1e6)
+    for a, b in zip(*out):
+        assert a.shape == b.shape and abs(a - b).max() < 1e-12 * abs(a).max()
+    assert solver.pieces(5, 1e4) == [slice(0, 2), slice(2, 4), slice(4, 5)] and solver.pieces(2, 1e9) == [slice(0, 1), slice(1, 2)]
 
 
 def test_pattern_of_a_patch_goes_on_through_the_horizon():

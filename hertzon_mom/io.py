@@ -20,7 +20,8 @@ def load_geometry(path_or_dict):
 def sweep(geometry, eps_r, tand, fmin, fmax, sigma=None, mesh_level='fast', npoints=201, tol=1e-3, gpu=None, log=None):
     """S-parameters (renormalised to 50 ohm) on npoints between fmin and fmax.
 
-    mesh_level: 'fast' (default cells) or 'accurate' (extra refinement along narrow slots between conductors).
+    mesh_level: 'fast' (default cells) or 'accurate' (extra refinement along narrow slots between conductors), with 'board' also
+    'coarse', see BoardModel.
     Returns (f, S, info) with S of shape (npoints, P, P).
     A geometry with the outline of the board under 'board' is solved with BoardModel, the board ends there; with 'layers' in the
     geometry eps_r and tand are not used.

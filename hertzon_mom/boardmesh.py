@@ -10,6 +10,7 @@ import platform
 import gmsh
 import numpy as np
 import shapely
+from scipy.spatial import cKDTree
 from shapely.geometry import LineString, MultiPoint, Polygon, shape
 from shapely.ops import polygonize, unary_union
 
@@ -18,7 +19,7 @@ from .mesh import port_frame
 
 SNAP = 1e-7                                      # m, grid of the geometry
 SIZES = 2.0 ** np.arange(-6, 1.1, 0.5)           # widths of strips and slots to look for, over the thickness of the board
-LEVELS = {'fast': 1.0, 'accurate': 0.6}          # mesh level: factor of all mesh sizes
+LEVELS = {'fast': 1.0, 'accurate': 0.6, 'coarse': 1.0}  # mesh level: factor of all mesh sizes; coarse: see boardcoarse
 
 # gmsh with several threads now and then ends the whole program on Apple Silicon ("OMP: Error #13: Assertion failure at
 # kmp_dispatch.cpp(1298)" or a segmentation fault). The OpenMP library inside its package is that of LLVM 14, whose threads
@@ -119,9 +120,21 @@ def triangulate(region, lines, size, fixed=(), whole=False, single=()):
     size says, those in single one. whole: triangles between the lines stay in one piece. Returns vertices and triangles
     (counter-clockwise)."""
     lines, fixed, single = ([LineString(r.coords) for r in x] for x in (rings(region) + list(lines), fixed, single))
-    net = shapely.union_all(lines + fixed + single, grid_size=GRID)
+    return divide(between(region, lines + fixed + single), size, fixed, whole, single)[:2]
+
+
+def between(region, lines):
+    """The parts of the region between the lines."""
+    net = shapely.union_all(lines, grid_size=GRID)
     shapely.prepare(region)
-    faces = [f for f in polygonize(net) if region.contains(f.representative_point())]
+    return [f for f in polygonize(net) if region.contains(f.representative_point())]
+
+
+def divide(faces, size, fixed=(), whole=False, single=(), field=None):
+    """Triangles in the faces, polygons that share their sides, see triangulate: vertices, triangles and, with field, the
+    number of the face of each. field (rate, size), for a mesh with few triangles: a straight line may stay one side, and
+    between the lines the triangles grow by rate times the distance from them, up to size(points). The faces may lie over
+    each other then."""
     loops = [[f.exterior, *f.interiors] for f in faces]
     # corners and the straight pieces between them, each once; side: which way round a loop runs along its piece
     X = [np.asarray(r.coords) for l in loops for r in l]
@@ -151,7 +164,7 @@ def triangulate(region, lines, size, fixed=(), whole=False, single=()):
     q = 1 / size((A[:, None] + u[:, None] * (B - A)[:, None]).reshape(-1, 2)).reshape(len(e), 17)
     c = np.zeros((len(e), 17))
     np.cumsum((q[:, 1:] + q[:, :-1]) / 32 * np.linalg.norm(B - A, axis=1)[:, None], 1, out=c[:, 1:])
-    n = np.maximum(1 + two, np.ceil(c[:, -1] - 0.15)).astype(int)
+    n = np.maximum(1 + two * (field is None), np.ceil(c[:, -1] - (0.15 if field is None else 0.3))).astype(int)
     if single:
         n[shapely.distance(shapely.MultiLineString(single), shapely.points((A + B) / 2)) < 10 * GRID] = 1
     first = np.cumsum(np.append(0, n - 1))
@@ -163,7 +176,8 @@ def triangulate(region, lines, size, fixed=(), whole=False, single=()):
     Q = np.concatenate([P, A[own] + w[:, None] * (B - A)[own]])
     # within a program that uses gmsh itself, its model and options stay as they were
     own = not gmsh.isInitialized()
-    options = {'General.Terminal': 0, 'Mesh.Algorithm': 5, 'General.NumThreads': THREADS,
+    # a size field on several threads never ends now and then (gmsh 4.15)
+    options = {'General.Terminal': 0, 'Mesh.Algorithm': 5, 'General.NumThreads': THREADS if field is None else 1,
                'Mesh.MeshSizeExtendFromBoundary': 1, 'Mesh.MeshSizeFromPoints': 1, 'Mesh.MeshSizeFromCurvature': 0,
                'Mesh.MeshSizeMin': 0, 'Mesh.MeshSizeMax': 1e22, 'Mesh.MeshSizeFactor': 1, 'Mesh.ElementOrder': 1,
                'Mesh.RecombineAll': 0}
@@ -185,10 +199,10 @@ def triangulate(region, lines, size, fixed=(), whole=False, single=()):
             z = [x, *range(len(P) + o, len(P) + o + z - 1), y]
             tag.append([G.addLine(s + 1, t + 1) for s, t in zip(z[:-1], z[1:])])
         run = [tag[p] if s else [-x for x in reversed(tag[p])] for p, s in zip(piece.tolist(), (a < b).tolist())]
-        j, ready = 0, []
-        for l in loops:
+        j, ready, surfaces = 0, [], {}
+        for number, l in enumerate(loops):
             if whole and len(l) == 1 and len(l[0].coords) == 4 and sum(map(len, run[j:j + 3])) == 3:
-                ready.append(j)
+                ready.append((number, j))
                 j += 3
                 continue
             c = []
@@ -196,11 +210,26 @@ def triangulate(region, lines, size, fixed=(), whole=False, single=()):
                 z = len(r.coords) - 1
                 c.append(G.addCurveLoop([x for t in run[j:j + z] for x in t]))
                 j += z
-            G.addPlaneSurface(c)
+            surfaces[number] = G.addPlaneSurface(c)
         G.synchronize()
+        view = None
+        if field is not None:                    # the lines first, each in one piece, then the field for what is between
+            gmsh.model.mesh.generate(1)
+            of = np.repeat(np.arange(len(e)), n)
+            m = np.arange(len(of)) - np.repeat(np.cumsum(n) - n, n)
+            inner = len(P) + first[of] + m
+            view = background(Q[np.where(m == 0, e[of] // len(P), inner - 1)],
+                              Q[np.where(m == n[of] - 1, e[of] % len(P), inner)], *field)
         gmsh.model.mesh.generate(2)
         ids, xyz, _ = gmsh.model.mesh.getNodes()
-        t = gmsh.model.mesh.getElementsByType(2)[1]
+        if field is None:
+            t, of = gmsh.model.mesh.getElementsByType(2)[1], None
+        else:
+            t = [gmsh.model.mesh.getElementsByType(2, x)[1] for x in surfaces.values()]
+            of = np.repeat(np.array(list(surfaces), int), [len(x) // 3 for x in t])
+            t = np.concatenate(t) if t else np.zeros(0)
+        if view is not None:
+            gmsh.view.remove(view)
     finally:
         if own:
             gmsh.finalize()
@@ -215,11 +244,53 @@ def triangulate(region, lines, size, fixed=(), whole=False, single=()):
     t = at[t.astype(int)].reshape(-1, 3)
     v = xyz.reshape(-1, 3)[:, :2]
     if ready:
-        t = np.concatenate([t, at[1 + a[np.array(ready)[:, None] + np.arange(3)]]])
+        number, j = np.transpose(ready)
+        t = np.concatenate([t, at[1 + a[j[:, None] + np.arange(3)]]])
+        of = of if field is None else np.concatenate([of, number])
     d = v[t][:, 1:] - v[t][:, :1]
     s = d[:, 0, 0] * d[:, 1, 1] < d[:, 0, 1] * d[:, 1, 0]
     t[s] = t[s][:, ::-1]
-    return v, t
+    return v, t, of
+
+
+def background(a, b, rate, size):
+    """Makes the size field of gmsh for triangles between lines with sides from a to b: as long as the sides, larger by
+    `rate` times the distance from them, at most size(points). Returns its view."""
+    length = np.linalg.norm(b - a, axis=1)
+    lo, hi = np.minimum(a, b).min(0), np.maximum(a, b).max(0)
+    step = max(hi - lo) / 150
+    x, y = (lo[i] + step * np.arange(int(np.ceil((hi[i] - lo[i]) / step)) + 1) for i in (0, 1))
+    grid = np.stack(np.meshgrid(x, y, indexing='ij'), -1).reshape(-1, 2)
+    value = size(grid)
+    length = np.maximum(length, value.max() / 20)  # very short sides are details of the outline
+    steps = np.geomspace(length.min() * 0.999, length.max() * 1.001, 13)
+    for low, high in zip(steps[:-1], steps[1:]):   # the nearest side of about every length
+        on = (length > low) & (length <= high)
+        if on.any():
+            d, i = cKDTree(np.concatenate([a[on], (a[on] + b[on]) / 2, b[on]])).query(grid)
+            value = np.minimum(value, length[on][i % on.sum()] + rate * d)
+    value = value.reshape(len(x), len(y))
+    i, j = (z.ravel() for z in np.meshgrid(np.arange(len(x) - 1), np.arange(len(y) - 1), indexing='ij'))
+    ends = (i, j), (i + 1, j), (i + 1, j + 1), (i, j + 1)
+    data = [x[k] for k, _ in ends] + [y[k] for _, k in ends] + [0 * x[i]] * 4 + [value[k] for k in ends]
+    view = gmsh.view.add('size')
+    gmsh.view.addListData(view, 'SQ', len(i), np.stack(data, 1).ravel())
+    field = gmsh.model.mesh.field.add('PostView')
+    gmsh.model.mesh.field.setNumber(field, 'ViewTag', view)
+    gmsh.model.mesh.field.setAsBackgroundMesh(field)
+    gmsh.option.setNumber('Mesh.MeshSizeExtendFromBoundary', 0)
+    gmsh.option.setNumber('Mesh.MeshSizeFromPoints', 0)
+    return view
+
+
+def filled(board, vias):
+    """The board without the holes that vias fill: it does not end there, and the ring would have many small triangles."""
+    board = shape(board) if not isinstance(board, shapely.Geometry) else board
+    if not vias or not any(z.interiors for z in pieces(board)):
+        return board
+    tree, area = shapely.STRtree([shapely.Point(v['x'], v['y']) for v in vias]), [np.pi * v['r'] ** 2 for v in vias]
+    fills = lambda hole: any(area[i] > 0.6 * hole.area for i in tree.query(hole, 'contains'))
+    return unary_union([Polygon(z.exterior, [r for r in z.interiors if not fills(Polygon(r))]) for z in pieces(board)])
 
 
 def barrel(x, y, r, n):
@@ -290,7 +361,7 @@ class Layout:
         air = np.concatenate([[1], er, [1]])
         self.lams = lams = C0 / fmax / np.sqrt((air[1:] + air[:-1]) / 2)  # at every interface
         self.lam = lams.min()
-        self.board = region([geo['board']], self.h, self.lam / 5)
+        self.board = self.outline([filled(geo['board'], vias)], self.h, self.lam / 5)
         used = {i for i, p in geo['metal'].items() if len(p)}
         used |= {v[k] for v in vias for k in ('from', 'to')}
         used |= {p[k] for p in ports for k in ('from', 'to', 'layer') if k in p}
@@ -300,7 +371,7 @@ class Layout:
         for i, x in self.next.items():
             x.sort(key=lambda j: abs(z[i] - z[j]))
         self.gap = {i: min([abs(z[i] - z[j]) for j in self.next[i]], default=self.h) for i in used}
-        self.metal = metal = {i: region(geo['metal'].get(i) or [], self.gap[i], self.q * lams[i] / 10) for i in used}
+        self.metal = metal = {i: self.outline(geo['metal'].get(i) or [], self.gap[i], self.q * lams[i] / 10) for i in used}
         self.cuts, self.rects, self.near = ({i: [] for i in used} for _ in range(3))
         self.walls, self.gaps, self.posts, self.holes = [], [], {i: [] for i in used}, {i: [] for i in used}
         self.barrels(vias)
@@ -311,13 +382,7 @@ class Layout:
         for p in ports:
             (self.gap_port if p.get('gap') else self.wall_port)(p, ground, driven)
         self.sort(ground, driven)
-        # rows of triangles along the edges: a tenth of the narrowest strip or slot
-        fine = {}
-        for i, m in metal.items():
-            d = self.gap[i]
-            fine[i] = min(0.1 * narrowest(m, d * SIZES), 0.12 * narrowest(grown(grown(m, d), -d).difference(m), d * SIZES))
-        self.strip = {i: max(min(min(fine[j] for j in (i, *self.next[i])), self.STRIP * self.gap[i]) * self.q, 2e-6)
-                      for i in used}
+        self.strip = self.strips()
         full = [i for i in used if not metal[i].is_empty]
         self.bare = self.board
         if 0 in full and self.N in full:         # else a layer has metal on one side only
@@ -337,6 +402,20 @@ class Layout:
 
         self.rows = []                           # lines in the ring along the edge of the board
         self.skin = self.flush()
+
+    @staticmethod
+    def outline(polys, h, longest):
+        """The metal or the board as the mesh follows it."""
+        return region(polys, h, longest)
+
+    def strips(self):
+        """Width of the rows of triangles along the edges on every interface: a tenth of the narrowest strip or slot."""
+        fine = {}
+        for i, m in self.metal.items():
+            d = self.gap[i]
+            fine[i] = min(0.1 * narrowest(m, d * SIZES), 0.12 * narrowest(grown(grown(m, d), -d).difference(m), d * SIZES))
+        return {i: max(min(min(fine[j] for j in (i, *self.next[i])), self.STRIP * self.gap[i]) * self.q, 2e-6)
+                for i in self.used}
 
     def flush(self):
         """The skin of the ring where two plates of metal come close to the edge of the board, over each other, and the number

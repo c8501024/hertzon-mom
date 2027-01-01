@@ -30,6 +30,7 @@ import copy
 import functools
 import os
 from concurrent.futures import ThreadPoolExecutor
+from threading import Lock
 
 import numba as nb
 import numpy as np
@@ -49,6 +50,7 @@ ETA0 = MU0 * C0
 GRID = 1e-9                                      # m, points closer than this are one
 PATTERNS = 4                                     # frequencies of a band whose patterns give those in between
 KEEP = 1e-8                                      # part of the solutions of a sweep that is left out for power and far field
+PIECE = 3e7                                      # bytes of the matrices of some frequencies that one thread works on
 ROUND = 2e-7                                     # of the size of the diagonal: errors of a matrix in single precision
 NEAR, MID = 2.5, 1.2                             # pairs further apart than this times their size: see boardfill.work
 gauss = functools.lru_cache(None)(np.polynomial.legendre.leggauss)
@@ -103,6 +105,12 @@ def memory(n, clear=True):
     if clear:
         threads(fill.clear, a, counter(), n)
     return a
+
+
+def pieces(n, size):
+    """Slices of n things, each of which takes size bytes: some for one thread at a time."""
+    step = max(1, int(PIECE // max(size, 1)))
+    return [slice(i, min(i + step, n)) for i in range(0, n, step)]
 
 
 def release(*arrays):
@@ -939,7 +947,7 @@ class Board:
             add(self.begin, 1)
         begun = n
         while n < most:
-            X, y = self.reduced(w, b, h[:, power[:n]], A[:, :n, :n], Q[..., :n])
+            X, y = self.solutions(w, b, h[:, power[:n]], A[:, :n, :n], Q[..., :n])
             # the residuals of all frequencies and ports are the columns of D[:, :k] @ c, see Residuals
             c = np.concatenate([load, np.einsum('fqn,fa->fqna', X, w).reshape(F, P, -1)], 2)
             k = c.shape[2]
@@ -973,7 +981,7 @@ class Board:
                 self.factorize(f.min(), True)
                 n = begun
         self.f, self.steps, self.z0, (w, b, h) = f, n, z0, self.terms(f)
-        x, y = self.reduced(w, b, h[:, power[:n]], A[:, :n, :n], Q[..., :n])  # (frequencies, ports, basis)
+        x, y = self.solutions(w, b, h[:, power[:n]], A[:, :n, :n], Q[..., :n])  # (frequencies, ports, basis)
         self.s = self.scattering(y, b, f, z0)
         # elements of the matrix are off by ROUND of the diagonal ones, which are 1 here: too much for the currents in
         # closed loops at a low frequency, whose elements are smaller by the square of the frequency
@@ -992,6 +1000,14 @@ class Board:
         k = max((s > (0 if self.top else KEEP) * s[0]).sum(), 1)
         self.x, self.V = (u[:, :k] * s[:k]).reshape(*x.shape[:2], k), self.scale[:N, None] * (V[:, :n] @ v[:k].T)
         return self.s
+
+    def solutions(self, w, b, h, A, Q):
+        """reduced for any number of frequencies, a few at a time in every thread: each one has a matrix of its own."""
+        few = pieces(len(w), 16 * A.shape[1] ** 2)
+        if len(few) < 2:
+            return self.reduced(w, b, h, A, Q)
+        with blas(1):
+            return [np.concatenate(x) for x in zip(*_POOL.map(lambda k: self.reduced(w[k], b[k], h[k], A, Q), few))]
 
     @staticmethod
     def reduced(w, b, h, A, Q):
@@ -1030,15 +1046,25 @@ class Board:
     def sources(self, k, ports):
         """What radiates at the frequencies k of the sweep for 1 W offered to each of the ports, for far_fields: the
         sources of the vectors of the basis, whose patterns are smooth in frequency. A few nodes serve many
-        frequencies: weights (f, node), shares (f, port, vector). mix (node, fs): for the currents in bare."""
+        frequencies: weights (f, node), shares (f, port, vector). mix (node, fs) and mixed (f, fs): for the currents in bare.
+
+        Far below the resonances the currents of the vectors nearly cancel, what is left radiates with the square of the
+        frequency and drowns in the errors between the nodes. So in a wide band the patterns are divided by the frequency,
+        and one node is close to zero: these errors then fall with the square of the frequency as well."""
         f = self.f[k]
         nodes, at = np.unique(f, return_inverse=True)
         weights = np.eye(len(nodes))[at]
         if len(nodes) > PATTERNS:
-            nodes = f.mean() + np.ptp(f) / 2 * np.cos(np.pi * (np.arange(PATTERNS) + 0.5) / PATTERNS)
+            lo, hi = nodes[0], nodes[-1]
+            wide = int(hi > 1.8 * lo)
+            n = PATTERNS - wide
+            nodes = (lo + hi) / 2 + (hi - lo) / 2 * np.cos(np.pi * (np.arange(n) + 0.5) / n)
+            nodes = np.append(nodes, [lo / 100] * wide)
             weights = np.array([np.prod([(f - b) / (a - b) for b in nodes if b != a], 0) for a in nodes]).T
+            if wide:
+                weights = weights * f[:, None] / nodes
         return dict(self.radiating, f=f, nodes=nodes, weights=weights, shares=self.shares(k)[:, ports],
-                    mix=self.weights(nodes))
+                    mix=self.weights(nodes), mixed=self.weights(f))
 
     # ---- power and far field ----
     @functools.cached_property
@@ -1095,10 +1121,15 @@ class Board:
         x, w = gauss(8)
         theta, phi = (x + 1) * np.pi / 4, np.arange(16) * np.pi / 8
         T, F = (x.ravel() for x in np.meshgrid(theta, phi, indexing='ij'))
-        E = np.concatenate(far_fields([self.sources(np.arange(len(self.f)), np.arange(self.ports))],
-                                      np.concatenate([T, np.pi - T]), np.tile(F, 2)), 1)
-        w = np.repeat(w * np.pi / 4 * np.sin(theta), len(phi)) * np.pi / 8 / (2 * ETA0)
-        return np.einsum('fdq,d->fq', abs(E) ** 2, np.tile(w, 4))
+        w = np.tile(np.repeat(w * np.pi / 4 * np.sin(theta), len(phi)) * np.pi / 8 / (2 * ETA0), 2)
+        src, out, lock = self.sources(np.arange(len(self.f)), np.arange(self.ports)), np.zeros((len(self.f), self.ports)), Lock()
+
+        def put(k, q, E):
+            some = np.einsum('fcdq,d->fq', abs(E) ** 2, w[q])
+            with lock:
+                out[k] += some
+        together(src, patterns(src, np.concatenate([T, np.pi - T]), np.tile(F, 2))[0], put)
+        return out
 
     def copper(self):
         """Power lost in the metal (f, driven port), as in radiated."""
@@ -1176,26 +1207,55 @@ def far_fields(blocks, theta, phi):
     """E_theta and E_phi times r exp(j k0 r) in the directions theta, phi (rad, 0 to pi and 0 to 2 pi), each
     (frequencies, directions, ports), of the blocks of Board.sources, one after the other. Blocks that hertzon-mom 0.2
     has made are fine as well."""
-    theta, phi = np.asarray(theta, float), np.asarray(phi, float)
-    u, out = np.sin(theta)[:, None] * np.stack([np.cos(phi), np.sin(phi)], 1), []
-    for src in map(current, blocks):
-        parts = {n: x for n, x in src.items() if n.startswith(('sheet', 'up', 'ring', 'bare'))}
-        c = np.concatenate([p[0] for p in parts.values()])
-        mid = (c.min(0) + c.max(0)) / 2          # phases relative to the middle change least with the frequency
-        size = np.linalg.norm(np.ptp(np.concatenate([p[0] for n, p in parts.items() if n[:2] != 'up']), 0))
-        parts = {n: (p[0] - mid, *p[1:]) for n, p in parts.items()} | dict(h=src['h'], er=src['er'])
-        step = max(1, 10 ** 6 // len(c))
-        jobs = []
-        for f, m in zip(src['nodes'], src['mix']):
-            if 'bare' in parts:
-                parts = {**parts, 'bare': (parts['bare'][0], src['bare'][1] @ m)}
-            jobs += [(parts, f, theta[i:i + step], phi[i:i + step], 0.5 / size) for i in range(0, len(u), step)]
-        with blas(1):
-            E = list(_POOL.map(lambda job: np.array(pattern(*job)), jobs))
-        E = np.concatenate(E, 1).reshape(2, len(src['nodes']), len(u), -1)
-        out.append(np.einsum('fm,cmdn,fpn->cfdp', src['weights'], E, src['shares'], optimize=True)
-                   * wave(2 * np.pi / C0 * src['f'][:, None] * (u @ mid))[:, :, None])
-    return tuple(np.concatenate(out, 1))
+    theta, phi, blocks = np.asarray(theta, float), np.asarray(phi, float), [current(b) for b in blocks]
+    u, n = np.sin(theta)[:, None] * np.stack([np.cos(phi), np.sin(phi)], 1), 0
+    out = np.empty((2, sum(len(b['f']) for b in blocks), len(theta), blocks[0]['shares'].shape[1]), complex)
+    for src in blocks:
+        E, mid = patterns(src, theta, phi)
+        own, n = out[:, n:n + len(src['f'])], n + len(src['f'])
+
+        def put(k, q, e):
+            own[:, k, q] = (e * wave(2 * np.pi / C0 * src['f'][k, None] * (u[q] @ mid))[:, None, :, None]).transpose(1, 0, 2, 3)
+        together(src, E, put)
+    return tuple(out)
+
+
+def patterns(src, theta, phi):
+    """The fields (node, E_theta and E_phi, direction, vector) of a block of sources at its nodes, with the phases relative to a point (x, y)
+    in the middle of them, where they change least with the frequency, and this point."""
+    parts = {n: x for n, x in src.items() if n.startswith(('sheet', 'up', 'ring', 'bare'))}
+    c = np.concatenate([p[0] for p in parts.values()])
+    mid = (c.min(0) + c.max(0)) / 2
+    size = np.linalg.norm(np.ptp(np.concatenate([p[0] for n, p in parts.items() if n[:2] != 'up']), 0))
+    parts = {n: (p[0] - mid, *p[1:]) for n, p in parts.items()} | dict(h=src['h'], er=src['er'])
+    step = max(1, 10 ** 6 // len(c))
+    at, jobs = [slice(i, i + step) for i in range(0, len(theta), step)], []
+    for f, m in zip(src['nodes'], src['mix']):
+        if 'bare' in parts:
+            parts = {**parts, 'bare': (parts['bare'][0], src['bare'][1] @ m)}
+        jobs += [(parts, f, theta[i], phi[i], 0.5 / size) for i in at]
+    with blas(1):
+        E = [np.array(e) for e in _POOL.map(lambda job: pattern(*job), jobs)]
+    return np.stack([np.concatenate(E[i:i + len(at)], 1) for i in range(0, len(E), len(at))]), mid
+
+
+def together(src, E, then):
+    """Calls then(k, q, fields) for pieces k of the frequencies and q of the directions of a block of sources, with the fields
+    (frequency, E_theta and E_phi, direction, port) to which the patterns E of the vectors add up."""
+    few, size = pieces(len(src['f']), 16 * E[0].size), 32 * E.shape[3]
+    if size * E.shape[2] <= PIECE:
+        jobs = [(slice(None), [k]) for k in few]
+    else:                                        # many directions: every thread takes some, for all frequencies
+        jobs = [(q, pieces(len(src['f']), PIECE / 4)) for q in pieces(E.shape[2], 4 * size)]
+
+    def some(job):
+        q, ks = job
+        e = E[:, :, q].reshape(len(E), -1)
+        for k in ks:
+            x = (src['weights'][k] @ e).reshape(-1, e.shape[1] // E.shape[3], E.shape[3]) @ src['shares'][k].transpose(0, 2, 1)
+            then(k, q, x.reshape(len(x), 2, -1, x.shape[2]))
+    with blas(1):
+        list(_POOL.map(some, jobs))
 
 
 def current(src):

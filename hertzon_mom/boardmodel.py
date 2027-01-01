@@ -11,6 +11,7 @@ import time
 import numpy as np
 
 from .board import C0, ETA0, Board, blas, far_fields, nodes
+from .boardcoarse import Coarse
 from .boardmesh import LEVELS, Layout, layered
 from .solver import _free_memory
 
@@ -42,7 +43,8 @@ class BoardModel:
 
     Ports are lumped: they are referred to the impedance given to sweep. sigma: conductivity of the metal (S/m), None:
     ideal; thickness: its thickness (m), for the loss only. fmax: highest frequency of interest, for the mesh, by default
-    the highest one of the first sweep. mesh_level: 'fast' or 'accurate' (40 % finer).
+    the highest one of the first sweep. mesh_level: 'fast', 'accurate' (40 % finer) or 'coarse', for what a board with all
+    the copper of a real layout radiates and for its inductances (see boardcoarse; layout.notes says what it left out).
     """
 
     def __init__(self, geo, eps_r=None, tand=0.0, sigma=None, fmax=None, mesh_level='fast', thickness=35e-6):
@@ -53,7 +55,7 @@ class BoardModel:
             if k not in geo:
                 raise ValueError("the geometry of a board needs '%s'" % k)
         if mesh_level not in LEVELS:
-            raise ValueError("mesh_level must be 'fast' or 'accurate'")
+            raise ValueError("mesh_level must be 'fast', 'accurate' or 'coarse'")
         self.geo, self.level, self.fmax = layered(geo, eps_r, tand), mesh_level, fmax
         self.copper = (sigma, thickness) if sigma else None
         self.layout = None
@@ -61,8 +63,11 @@ class BoardModel:
             self.mesh()
 
     def mesh(self):
-        t = time.time()
-        self.layout = o = Layout(self.geo, self.fmax, self.level)
+        t, free = time.time(), _free_memory()
+        if self.level == 'coarse':
+            self.layout = o = Coarse(self.geo, self.fmax, room=np.sqrt(0.9 * free / 34) if free else np.inf)
+        else:
+            self.layout = o = Layout(self.geo, self.fmax, self.level)
         self.names = o.names
         self.gaps = [(o.sheets[k], np.flatnonzero(_inside(rect, o.sheets[k].c)), d, g) for k, rect, d, g in o.gaps]
         kinds = np.array([k == 'gap' for k, _ in o.order])
@@ -114,7 +119,8 @@ class BoardModel:
                 ring = o.ring(lo, hi)
                 own = list(o.sheets.values())
                 N, metal = o.unknowns(ring), o.unknowns()
-                need = 25.0 * N * N              # half of the matrix at four frequencies and its factor
+                need = 26.0 * N * N + 3e8        # half of the matrix at four frequencies and its factor, the program itself
+                need += 16.0 * N * (6 * P + 5 * 2 * max(80, 10 * P))  # and the reduced basis, see Board.sweep
                 if self.copper:                  # and the loss of the currents that face each other
                     need += sum(8.0 * len(p.spots[1]) * (metal - p.T.shape[1]) for p in own)
                 free = _free_memory()
@@ -193,6 +199,12 @@ class BoardSweep:
         at frequency number k for 1 W offered to a port. For many frequencies: board.far_fields(result.sources(), ...)."""
         th, ph = np.broadcast_arrays(np.asarray(theta, float), np.asarray(phi, float))
         return tuple(E.reshape(th.shape) for E in far_fields(self.sources(k, [port]), th.ravel(), ph.ravel()))
+
+    def magnetic_field(self, k, points, port=0):
+        """H (n, 3) in A/m at the points (n, 3) in m around the board at frequency number k for 1 W offered to a port, z from
+        the lower face of the board. For several ports or waves at all of them: boardnear.magnetic_field(result.sources(), ...)."""
+        from .boardnear import magnetic_field
+        return magnetic_field(self.sources(k, [port]), self.f[k], points)[..., 0]
 
     def antenna_parameters(self, k, port=0, ntheta=91, nphi=73):
         """Pattern over the whole sphere and the usual figures at frequency number k, names as in
