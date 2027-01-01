@@ -2,7 +2,7 @@
 
 The matrix is smooth over the frequency and is computed at a few frequencies only, with polynomials in between. One
 factorisation in the middle of the band is applied to the residuals at the frequencies and ports that are worst; the
-results extend the space until no residual of the sweep is larger than TOL. The narrow resonances come from the small
+results extend the space until the residuals are below TOL and the S-parameters stay the same. The narrow resonances come from the small
 matrix, which is solved at every wavelength.
 """
 from __future__ import annotations
@@ -81,40 +81,45 @@ def _lagrange(x, f):
     return np.array([np.prod([(f - b) / (a - b) for b in np.delete(x, i)]) for i, a in enumerate(x)])
 
 
-def solve_band(band, freqs, tol=0.02, most=400, block=12, log=None):
-    """S-parameters [frequency, out, in] and the effective indices at FREQS (THz)."""
+def solve_band(band, freqs, tol=0.02, most=600, block=12, log=None, change=1e-3):
+    """S-parameters [frequency, out, in] and the effective indices at FREQS (THz).
+
+    The fields of the space that satisfy the equations tested with the space itself give S-parameters with an error of
+    second order, also at narrow resonances. There the field is strong, and the same residual makes a larger error: the
+    residuals count with the strength of the field. The sweep ends when these are below TOL and the last vectors have moved
+    no S-parameter by more than CHANGE."""
     t0 = time.perf_counter()
     freqs = np.asarray(freqs, float)
     nq, npt, n = len(band.nodes), band.B[0].shape[1], band.B[0].shape[0]
     rng = np.random.default_rng(0)
-    probes = 2 * most
-    look = freqs if len(freqs) <= 80 else freqs[np.unique(np.linspace(0, len(freqs) - 1, 80).astype(int))]
+    probes = 2 * most + 60
+    grid = np.unique(np.linspace(0, len(freqs) - 1, min(len(freqs), 80)).astype(int))
     V = np.zeros((n, 0), np.complex64)
     W = [np.zeros((n, 0), np.complex64) for _ in range(nq)]
     M = np.zeros((nq, 0, 0), complex)
     G = np.zeros((nq, 0, npt), complex)
     pick = rng.integers(0, 2, (probes, n)).astype(np.float32) * 2 - 1   # random combinations that measure the residuals
     sB = np.stack([pick @ b.astype(np.complex64) for b in band.B])
-    sW = [np.zeros((probes, 0), np.complex64) for _ in range(nq)]
+    sW = np.zeros((nq, probes, 0), np.complex64)
     size = np.linalg.norm(sB[nq // 2], axis=0) / np.sqrt(probes)
-    new = np.concatenate([band.B[q] for q in np.unique([0, nq // 2, nq - 1])], 1)
-    at_f = list(np.repeat(band.nodes[np.unique([0, nq // 2, nq - 1])], npt))
-    rounds = 0
+    ends = np.unique([0, nq // 2, nq - 1])
+    new, at_f = np.concatenate([band.B[q] for q in ends], 1), np.repeat(band.nodes[ends], npt)
+    rounds, S, moved, converged = 0, None, np.inf, False
     while True:
         Z = np.empty(new.shape, np.complex64)
         for i, factor in enumerate(band.factors):
-            mine = np.flatnonzero(np.abs(band.f_factor[:, None] - np.array(at_f)).argmin(0) == i)
+            mine = np.flatnonzero(np.abs(band.f_factor[:, None] - at_f).argmin(0) == i)
             if len(mine):
                 Z[:, mine] = factor.solve(new[:, mine])
         Q = _extend(V, Z)
         if not Q.shape[1]:                                         # single precision is exhausted
-            full = _map(lambda f: _reduced(band, sWa, sB, f), freqs)
             break
         k, m = V.shape[1], Q.shape[1]
         grown = np.zeros((nq, k + m, k + m), complex)
         grown[:, :k, :k] = M
         G2 = np.zeros((nq, k + m, npt), complex)
         G2[:, :k] = G
+        more = np.empty((nq, probes, m), np.complex64)
         for q in range(nq):
             AQ = band.ops[q](Q)
             grown[q, :k, k:] = V.T @ AQ
@@ -122,50 +127,43 @@ def solve_band(band, freqs, tol=0.02, most=400, block=12, log=None):
             grown[q, k:, :k] = grown[q, :k, k:].T                  # the matrix is symmetric
             G2[q, k:] = Q.T @ band.B[q]
             W[q] = np.concatenate([W[q], AQ], 1)
-            sW[q] = np.concatenate([sW[q], pick @ AQ], 1)
-        V, M, G = np.concatenate([V, Q], 1), grown, G2
+            more[q] = pick @ AQ
+        V, M, G, sW = np.concatenate([V, Q], 1), grown, G2, np.concatenate([sW, more], 2)
         rounds += 1
-        sWa = np.stack(sW)
+        last, (S, strong) = S, map(np.array, zip(*_map(lambda f: _tested(band, M, G, f), freqs)))
+        step = np.full(len(freqs), np.inf) if last is None else np.abs(S - last).max((1, 2))
+        # the residuals on a grid, at the resonances and where the last vectors changed most
+        peaks = np.flatnonzero((strong > np.r_[0, strong[:-1]]) & (strong > np.r_[strong[1:], 0]) & (strong > 1.5 * np.median(strong)))
+        peaks = peaks[np.argsort(-strong[peaks])[:60]]
+        look = np.unique(np.concatenate([grid, peaks, [step.argmax()]]))
         use = min(probes, 2 * V.shape[1] + 60)
-        small = _map(lambda f: _reduced(band, sWa[:, :use], sB[:, :use], f), look)
-        res = np.array([r for _, _, r in small]) / size
-        worst = res.max()
-        if worst < tol:                                            # the sweep may have resonances between them
-            full = _map(lambda f: _reduced(band, sWa[:, :use], sB[:, :use], f), freqs)
-            every = np.array([r for _, _, r in full]) / size
-            worst = every.max()
-            if worst >= tol:
-                bad = np.flatnonzero(every.max(1) >= 0.5 * tol)
-                look = np.unique(np.concatenate([look, freqs[bad[::max(1, len(bad) // 40)]], [freqs[every.max(1).argmax()]]]))
-                small = _map(lambda f: _reduced(band, sWa[:, :use], sB[:, :use], f), look)
-                res = np.array([r for _, _, r in small]) / size
+        small = _map(lambda f: _reduced(band, sW[:, :use], sB[:, :use], f), freqs[look])
+        force = np.array([np.linalg.norm(y, axis=0) for _, y, _ in small])
+        res = np.array([v for _, _, v in small]) / size * np.maximum(force / np.median(force, 0), 1)
+        worst, moved = res.max(), step.max()
+        converged = bool(worst < tol and moved < change)
         if log:
-            log(f"{V.shape[1]} vectors, residual {worst:.1e}, {time.perf_counter() - t0:.0f} s")
-        if worst < tol or V.shape[1] >= most:
-            if worst >= tol:
-                full = _map(lambda f: _reduced(band, sWa[:, :use], sB[:, :use], f), freqs)
+            log(f"{V.shape[1]} vectors, residual {worst:.1e}, change {moved:.1e}, {time.perf_counter() - t0:.0f} s")
+        if converged or V.shape[1] >= most:
             break
         new, at_f = [], []
         left = res.copy()
         for _ in range(block):
             i, p = np.unravel_index(left.argmax(), left.shape)
-            if left[i, p] < 0.3 * tol:
+            if left[i, p] < 0.1 * min(tol, worst):
                 break
+            f = freqs[look[i]]
             w, y, _ = small[i]
-            new.append(sum(c * (b[:, p] - v @ y[:, p].astype(np.complex64)) for c, b, v in zip(w, band.B, W)) / size[p])
-            at_f.append(look[i])
-            left[np.abs(look - look[i]) <= (look.max() - look.min()) / 40, p] = 0
-        new = np.stack(new, 1)
-    S = np.empty((len(freqs), npt, npt), complex)
-    for i, f in enumerate(freqs):
-        w, y, _ = full[i]
-        half = np.tensordot(w, G, 1).T @ y                        # the error of the sum below is of second order
-        S[i] = half + half.T - y.T @ np.tensordot(w, M, 1) @ y
+            y = y[:, p].astype(np.complex64)
+            new.append(sum(c * (b[:, p] - v @ y) for c, b, v in zip(w, band.B, W)) / size[p])
+            at_f.append(f)
+            left[np.abs(freqs[look] - f) <= np.ptp(freqs) / 40, p] = 0
+        new, at_f = np.stack(new, 1), np.array(at_f)
     if (np.abs(S) ** 2).sum(1).max() > 1.02:
         warnings.warn("The sweep gives more power at the ports than goes in; use a smaller tol", RuntimeWarning, stacklevel=3)
     beta = np.stack([band.weights(f) @ band.beta for f in freqs])
     neff = beta * C0 / (2 * np.pi * freqs[:, None])
-    info = dict(vectors=V.shape[1], rounds=rounds, residual=worst, converged=bool(worst < tol), nodes=nq,
+    info = dict(vectors=V.shape[1], rounds=rounds, residual=worst, change=moved, converged=converged, nodes=nq,
                 times=dict(band.times, sweep=time.perf_counter() - t0))
     return S, neff, info
 
@@ -185,6 +183,14 @@ def _extend(V, Z, drop=2e-5):
 def _map(task, values):
     with threadpool_limits(1, "blas"), ThreadPoolExecutor(os.cpu_count()) as pool:
         return list(pool.map(task, values))
+
+
+def _tested(band, M, G, f):
+    """S-parameters from the equations tested with the space itself, and the size of the fields."""
+    w = band.weights(f)
+    g = np.tensordot(w, G, 1)
+    y = np.linalg.solve(np.tensordot(w, M, 1), g)
+    return g.T @ y, np.linalg.norm(y)
 
 
 def _reduced(band, sW, sB, f):

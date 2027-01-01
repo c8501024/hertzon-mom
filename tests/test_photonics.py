@@ -92,6 +92,30 @@ def test_bend_and_sweep():
     assert neff[1, 0] == pytest.approx(r.neff[0], abs=1e-4)
 
 
+def test_sweep_at_a_narrow_resonance():
+    """A weakly coupled ring, 1.5 um: the sweep must not stop before it has the height of the resonance."""
+    from shapely.geometry import Point
+    disc = Point(0, 0).buffer(1.725, 64).difference(Point(0, 0).buffer(1.275, 64))
+    guide = box(-2.4, -2.6, -1.95, 2.6)
+    m = PhotonicModel([Layer(unary_union([disc, guide]), -.11, .11, silicon)], [Port(-2.175, -2.6, "-y", .8), Port(-2.175, 2.6, "+y", .8)],
+                      silica, cell=0.15)
+    lam = np.linspace(1.5, 1.6, 401)
+    S, _, info = m.sweep(lam)
+    i = np.abs(S[:, 1, 0]).argmin()
+    assert info["converged"] and np.abs(S[i, 1, 0]) < 0.9
+    assert np.abs(S[i] - m.solve(lam[i]).S).max() < 3e-3
+    assert (np.abs(S) ** 2).sum(1).max() < 1.003
+
+
+def test_grating_against_fem():
+    """20 periods of 320 nm, 500 and 400 nm wide, at 1510 nm: FEM |S11| 0.403, |S21| 0.910."""
+    teeth = [box(.5 + .32 * i, -.25, .66 + .32 * i, .25) for i in range(20)]
+    shape = unary_union([box(0, -.25, .5, .25), *teeth, box(.5, -.2, 6.9, .2), box(6.9, -.25, 7.4, .25)])
+    r = PhotonicModel([Layer(shape, -.11, .11, 3.4777)], [Port(0, 0, "-x", .7), Port(7.4, 0, "+x", .7)], 1.444, cell=0.1).solve(1.51)
+    assert abs(r.S[0, 0]) == pytest.approx(0.403, abs=0.02)
+    assert abs(r.S[1, 0]) == pytest.approx(0.910, abs=0.01)
+
+
 def test_factorisation_against_dense():
     m = PhotonicModel(*bend(1.0), silica, cell=0.17, order=1)
     sys = m.prepare(1.55)

@@ -96,8 +96,8 @@ it needs no mesh, no open boundary and no distance to one.
 
 ![Ring resonator with a radius of 5 um, MoM against 3D FEM](docs/img/photonic_ring.png)
 
-*Ring with a radius of 5 µm between two waveguides, all 2001 wavelengths in 4.3 minutes. The resonances are 0.1 to 0.5 nm above
-those of the FEM.*
+*Ring with a radius of 5 µm between two waveguides, all 2001 wavelengths in 4.8 minutes. The resonances are 0.1 to 0.5 nm above
+those of the FEM with its usual mesh; see below for finer meshes.*
 
 ```python
 from shapely.geometry import box
@@ -114,7 +114,8 @@ S, neff, info = m.sweep([1.50, 1.55, 1.60])
 - **Ports** launch and receive the guided modes of the discretised waveguide. The model continues the guides outwards and absorbs
   the light there. A straight guide transmits 1.0000 and reflects −64 dB.
 - **Solver:** recursive skeletonisation, a direct solver, as preconditioner of GMRES: 4 to 10 steps, also on a resonance.
-- **Sweep:** all wavelengths are solved in one space of 100 to 250 vectors. The matrix is computed at 4 to 9 frequencies.
+- **Sweep:** all wavelengths are solved in one space of 100 to 300 vectors. The matrix is computed at 4 to 9 frequencies. The sweep
+  ends when new vectors change no S-parameter by more than 0.001. On a resonance of 0.1 nm it is within 0.001 of a direct solution.
 - `guide_modes` gives the effective indices of a cross-section alone.
 
 Silicon, 220 nm high, in silica at 1550 nm, on 4 cores. FEM and FDTD (MEEP) are the values of Hertzon's `docs/PHOTONICS.md`:
@@ -126,15 +127,23 @@ Silicon, 220 nm high, in silica at 1550 nm, on 4 cores. FEM and FDTD (MEEP) are 
 | Bend, radius 1 µm | 0.44 dB | 0.45 dB | 0.42 dB | | |
 | Bend, radius 2 µm | 0.075 dB | 0.074 dB | 0.067 dB | 8 s, 0.7 GB | |
 | Coupler of 3 µm, through / cross | −2.67 / −3.69 dB | −2.77 / −3.62 dB | −2.65 / −3.70 dB | 19 s, 1.1 GB | |
-| Ring, radius 2.5 µm, 1500 to 1600 nm | 1511.9, 1546.7, 1583.1 nm | 1511.3, 1546.3, 1582.9 nm | | 115 s, 3.8 GB | 390 s, 4 GB |
+| Ring, radius 2.5 µm, 1500 to 1600 nm | 1511.9, 1546.7, 1583.1 nm | 1511.3, 1546.3, 1582.9 nm | | 131 s, 4.0 GB | 390 s, 4 GB |
 | Ring, radius 5 µm, one wavelength | | | | 35 to 40 s, 1.6 GB | 80 to 90 s, 12 GB |
+| Taper, 500 nm to 1 µm over 2 µm, transmission | −0.010 dB | −0.010 dB | | | |
+| Y splitter of 2 µm with bent arms, each output | −3.13 dB | −3.12 dB | | | |
+| MMI of 1.5 x 2 µm, each output | −3.37 dB | −3.36 dB | | | |
+| MMI, reflection S11 | 0.053 | 0.069 | | | |
+| Grating of 20 periods, 1510 nm, reflection S11 / transmission S21 | 0.395 / 0.913 | 0.403 / 0.910 | | | |
+
+The resonances of a ring move up with finer meshes in both methods, towards about 1512.5 nm for the first one of the ring with
+2.5 µm: MoM 1511.9 nm with the default cells of 113 nm and 1512.3 nm with 75 nm, FEM 1511.3 nm with edges of 90 nm in the core and
+1512.0 nm with 72 nm. Small reflections differ most: 0.063 against 0.089 for a grating that hardly reflects.
 
 The times were measured on different machines of the same kind, so they show the order of magnitude. `validation/photonics` has the
 scripts.
 
 **Limits:** one cladding everywhere (no substrate, no air above the chip), vertical side walls, waveguides along x or y at the ports,
-no far field and no field plots. A rib with its slab works but is slow, because the slab is filled with cells. At a narrow resonance
-the sweep differs from the solution at that wavelength by up to 0.02 in S.
+no far field and no field plots. A rib with its slab works but is slow, because the slab is filled with cells.
 
 ## Installation
 

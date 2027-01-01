@@ -299,7 +299,7 @@ class PhotonicModel:
 
     def sweep(self, wavelengths, tol=0.02, factors=3, nodes=None, log=None):
         """S-parameters [wavelength, out, in] and effective indices [wavelength, mode] at WAVELENGTHS (um), and information
-        about the solution. TOL: largest relative residual; the error of the S-parameters is about its square. FACTORS, NODES:
+        about the solution. TOL: largest relative residual, weighted with the strength of the field. FACTORS, NODES:
         number of frequencies at which the matrix is factorised and computed."""
         lam = np.asarray(wavelengths, float)
         band = Band(self, lam.min(), lam.max(), factors, nodes)
