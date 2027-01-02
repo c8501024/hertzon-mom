@@ -11,6 +11,7 @@ from scipy import fft as sf
 from shapely.geometry import box
 from shapely.ops import unary_union
 
+from .fields import plane
 from .grid import REACH, Cells
 from .kernel import bases
 from .modes import kernel_of, modes_of, step, strip_modes
@@ -314,6 +315,13 @@ class PhotonicModel:
                                                            sys["times"] + [t1 - t0, t2 - t1, t3 - t2])),
                     iterations=steps, top=len(fac.top), reused=fac.reused)
         return Result(lam, S, neff, info, X if currents else None)
+
+    def fields(self, result, z=0.0, source=0, margin=0.5):
+        """E and H in the horizontal plane at the height Z (um), up to MARGIN around the cores, for 1 W in the mode SOURCE (the
+        number of a column of S). RESULT: of solve(..., currents=True). The plane must lie in the cladding or the cores."""
+        if result.currents is None:
+            raise ValueError("Solve with currents=True to compute fields")
+        return plane(self, result.wavelength, result.currents[:, source], z, margin)
 
     def sweep(self, wavelengths, tol=0.02, factors=3, nodes=None, log=None):
         """S-parameters [wavelength, out, in] and effective indices [wavelength, mode] at WAVELENGTHS (um), and information

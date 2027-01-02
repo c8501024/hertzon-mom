@@ -168,6 +168,52 @@ def test_sweep_with_layers():
     assert np.abs(S[1] - m.solve(1.55).S).max() < 1e-3
 
 
+RIB = dict(below=[(.09, 3.4777), (0, 1.444)])         # slab of 90 nm on glass
+
+
+def test_slab_mode_is_the_floor():
+    """Light can escape into the slab beside a rib: index of its TE mode from the equation of the symmetric slab, 2.1044."""
+    from hertzon_mom.photonics.stack import LayeredKernel, Side
+    k0 = 2 * np.pi / 1.55
+    ker = LayeredKernel(.1, [(.09, .22)], bases([(.09, .22)], (0,), None, 0), k0, 1.444, Side.of(RIB["below"], 1.55))
+    assert ker.floor(3.4777 * k0) / k0 == pytest.approx(2.1044, abs=3e-3)
+
+
+def test_rib():
+    """Rib of 500 nm x 220 nm on a slab of 90 nm: femwell 2.5693."""
+    mode, = guide_modes([[(0, .5)]], [(.09, .22)], 3.4777, 1.444, 1.55, **RIB)
+    assert mode.beta.real * 1.55 / (2 * np.pi) == pytest.approx(2.5693, abs=2e-3)
+    assert abs(mode.beta.imag) < 1e-5
+
+
+def test_nitride_bend():
+    """Silicon nitride, 1 um x 400 nm, radius 4 um: FEM 5.05 dB."""
+    layers, _ = bend(4.0, w=1.0)
+    m = PhotonicModel([Layer(layers[0].shape, -.2, .2, 1.9963)], [Port(0, 0, "-y", 1.4), Port(4.4, 4.4, "+x", 1.4)], 1.444)
+    assert -20 * np.log10(abs(m.solve(1.55).S[1, 0])) == pytest.approx(5.0, abs=0.1)
+
+
+@pytest.mark.parametrize("layers", [{}, dict(below=[(-.5, silicon)], above=[(.5, 1.0)])])
+def test_fields(layers):
+    """Ampere's view of Faraday's law: H from the numerical curl of E; and the power through a section is 1 W."""
+    m = straight([Layer(box(0, -.25, 2, .25), -.11, .11, 3.4777)], cell=0.17, **layers)
+    r = m.solve(1.55, currents=True)
+    lo, f, hi = (m.fields(r, z) for z in (.295, .3, .305))
+    dx, dy = (np.gradient(f.E, f.x[1] - f.x[0], axis=a) for a in (0, 1))
+    dz = (hi.E - lo.E) / .01
+    H = np.stack([dy[..., 2] - dz[..., 1], dz[..., 0] - dx[..., 2], dx[..., 1] - dy[..., 0]], -1) * 1j / (2 * np.pi / 1.55 * 376.73)
+    part = np.s_[np.searchsorted(f.x, .5):np.searchsorted(f.x, 1.5), 3:-3]
+    assert np.abs(H[part] - f.H[part]).max() < 0.1 * np.abs(f.H[part]).max()
+    power = 0
+    for a, b, n in ((-.49, -.11, 4), (-.11, .11, 4), (.11, .49, 4)):
+        for t, w in zip(*np.polynomial.legendre.leggauss(n)):
+            g = m.fields(r, (a + b) / 2 + (b - a) / 2 * t)
+            power += w * (b - a) / 2 * g.poynting[np.searchsorted(g.x, 1.0), :, 0].sum() * (g.y[1] - g.y[0]) * 1e-12
+    assert power == pytest.approx(1, abs=0.05)
+    with pytest.raises(ValueError, match="currents=True"):
+        m.fields(m.solve(1.55))
+
+
 def test_factorisation_against_dense():
     m = PhotonicModel(*bend(1.0), silica, cell=0.17, order=1)
     sys = m.prepare(1.55)

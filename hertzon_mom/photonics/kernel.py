@@ -158,12 +158,8 @@ class Kernel:
     def __init__(self, d, heights, funcs, k):
         self.d, self.k, self.heights, self.funcs = d, float(k), [tuple(h) for h in heights], list(funcs)
         self.mirror = None                      # heights of the sources when they are mirrored at an interface
-        self.jobs, self.terms = {}, []          # correlations over the height to integrate; (a, b, kind, job)
-        for a, A in enumerate(self.funcs):
-            for b, B in enumerate(self.funcs[a:], a):
-                pair = tuple(sorted((A.comp, B.comp)))
-                key = (A.layer, A.order, B.layer, B.order, pair in ((0, 2), (1, 2)))
-                self.terms.append((a, b, pair, self.jobs.setdefault(key, len(self.jobs))))
+        self.curl = False
+        self._terms([(a, b) for a in range(len(self.funcs)) for b in range(a, len(self.funcs))])
         par = lambda f: np.array([(f.comp == 0) + f.px, (f.comp == 1) + f.py])      # noqa: E731
         P = np.array([par(f) for f in self.funcs]).T % 2
         self.sign = np.where(P[:, :, None] == P[:, None], 1, -1).astype(np.int8)     # parity in the two distances
@@ -171,6 +167,21 @@ class Kernel:
         self.top = max(A[1] - B[0] for A in self.heights for B in self.heights)
         self.ends = sorted(ends | {0.0})
         self.degree = 2 * max(max(f.px, f.py) for f in self.funcs) + 2
+
+    def _terms(self, pairs):
+        """Which pairs of functions to compute: correlations over the height to integrate, and (a, b, kind, job)."""
+        self.jobs, self.terms = {}, []
+        for a, b in pairs:
+            A, B = self.funcs[a], self.funcs[b]
+            pair = (A.comp, B.comp) if self.curl else tuple(sorted((A.comp, B.comp)))
+            slope = pair in ((0, 1), (1, 0)) if self.curl else pair in ((0, 2), (1, 2))
+            self.terms.append((a, b, pair, self.jobs.setdefault((A.layer, A.order, B.layer, B.order, slope), len(self.jobs))))
+
+    def observe(self, rows, curl=False):
+        """Only the field that the first ROWS functions receive from the others; with CURL its curl."""
+        self.curl = curl
+        self._terms([(a, b) for a in range(rows) for b in range(rows, len(self.funcs))])
+        return self
 
     def small(self, d, funcs):
         """The same for a grid of pitch d and other functions."""
@@ -290,6 +301,13 @@ class Kernel:
             A, B = self.funcs[a], self.funcs[b]
             X, Y = (A.px, B.px), (A.py, B.py)
             m = lambda kx, ky: mass(job, X + (kx,), Y + (ky,))       # noqa: E731, B023
+            if self.curl:                       # (curl g e_j)_i = e_ilj d_l g; the derivatives act on the correlations
+                if kind[0] == kind[1]:
+                    continue
+                i, j = kind
+                turn = -1 if (j - i) % 3 == 1 else 1              # e_ilj with l the third direction
+                K[a, b] = -k ** 2 * turn * m(int(3 - i - j == 0), int(3 - i - j == 1))
+                continue
             if kind == (2, 2):
                 v = -m(2, 0) - m(0, 2)
                 if A == B and not self.mirror:

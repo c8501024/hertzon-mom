@@ -112,7 +112,15 @@ S, neff, info = m.sweep([1.50, 1.55, 1.60])
 PhotonicModel([core], m.ports, silica, below=[(-2.11, silicon)], above=[(1.11, 1.0)])
 # the same strip lying on the glass, in air: the cladding around the core is the air
 PhotonicModel([Layer(core.shape, 0, 0.22, silicon)], m.ports, 1.0, below=[(0, silica), (-2, silicon)])
+# a rib of 500 x 220 nm on a slab of 90 nm: only the rib is a core, the slab is a layer
+PhotonicModel([Layer(core.shape, 0.09, 0.22, silicon)], m.ports, silica, below=[(0.09, silicon), (0, silica)])
+
+f = m.fields(m.solve(1.55, currents=True), z=0.0)                  # f.E, f.H on the points f.x, f.y, for 1 W
 ```
+
+![Field of a ring resonator](docs/img/photonic_fields.png)
+
+*`examples/photonic_fields.py`: ring with a radius of 2.5 µm at 1546.65 nm, in the middle of the silicon. The field takes 3 s after the solution.*
 
 - **Mesh:** square cells of about a quarter of the wavelength in the core with quadratic functions, and two or three polynomials
   over the height. Cells that a curved or slanted wall cuts are integrated over their filled part.
@@ -163,8 +171,21 @@ Substrate and air (`validation/photonics/layers.py`), strip of 500 nm x 220 nm a
 A substrate or air at a distance costs about 15 % more time. A strip that touches the air or the glass needs about twice the unknowns and three to
 six times the time.
 
+Ribs and silicon nitride (`validation/photonics/ribs_nitride.py`):
+
+| | MoM | Reference |
+|---|---|---|
+| Rib 500 nm x 220 nm on a slab of 90 nm, index | 2.5684 | 2.5693 |
+| Rib, bend with a radius of 1 µm | 7.71 dB | 7.87 to 7.94 dB |
+| Rib, bend with a radius of 2 µm | 2.87 dB | 2.97 dB |
+| Nitride 1 µm x 400 nm, bend with a radius of 4 µm | 4.99 dB | 5.05 dB |
+| Nitride, MMI 1 x 2 with outputs that move apart, each output | −3.43 dB | −3.43 / −3.45 dB |
+
 **Limits:** the cores lie in one cladding between flat layers (a core cannot cross an interface), vertical side walls, waveguides along x or y at the ports,
-no far field and no field plots. A rib with its slab works but is slow, because the slab is filled with cells. Walls that
+no far field. Fields are
+computed in horizontal planes in the cladding and the cores, not inside other layers. The slab of a rib has no edges; a slab with edges can
+be a second core layer, which is slow. Guides that run side by side at the ports must be far enough apart not to couple, since they
+are continued outwards: nitride guides 0.7 µm apart change S by 0.15 dB. Walls that
 do not follow the grid add a loss of about 1.5 dB/cm, so the small leakage of curved guides cannot be read from S.
 
 ## Installation

@@ -64,9 +64,11 @@ def modes_of(kernel, axis, cells, roots, count, n_max):
     """(Line, modes), with the line long enough for the mode that reaches farthest into the cladding."""
     sharp = isinstance(kernel, LayeredKernel)                   # the loss into a substrate needs a longer sum
     length = (70 if sharp else 50) / kernel.k
+    start = None
     while True:
         line = Line(kernel, axis, cells, roots, length, 20.0 if sharp else 12.0)
-        modes = line.modes(count, n_max)
+        modes = [line._polish(b) for b in start] if start else line.modes(count, n_max)
+        start = [m.beta.real for m in modes]
         need = (48 if sharp else 34) / min(m.beta.real - kernel.floor(n_max * kernel.k) for m in modes)
         if need <= 1.02 * length or length > 2000 / kernel.k:
             return line, modes
