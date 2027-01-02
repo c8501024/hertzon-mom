@@ -63,11 +63,12 @@ class _Image(Kernel):
         self.top = max(ends)
 
     def _assemble(self, *args):
-        K = super()._assemble(*args) * self.factor
-        flip = np.array([(-1.0) ** (f.order + (f.comp == 2)) for f in self.funcs])
-        for a in range(len(flip)):                              # the blocks below the diagonal follow from those above
-            K[a, a:] *= flip[a:, None, None]
-            K[a + 1:, a] *= flip[a + 1:, None, None]
+        K = super()._assemble(*args)
+        for a, b, *_ in self.terms:                             # the blocks below the diagonal follow from those above
+            f = self.factor * (-1.0) ** (self.funcs[b].order + (self.funcs[b].comp == 2))
+            K[a, b] *= f
+            if a != b and not self.curl:
+                K[b, a] *= f
         return K
 
 
@@ -76,7 +77,7 @@ class LayeredKernel(Kernel):
 
     def __init__(self, d, heights, funcs, k0, n_clad, below=None, above=None):
         super().__init__(d, heights, funcs, k0 * n_clad)
-        self.k0, self.n_clad, self.below, self.above = k0, n_clad, below, above
+        self.k0, self.n_clad, self.below, self.above, self._floor = k0, n_clad, below, above, {}
         lo, hi = min(h[0] for h in self.heights), max(h[1] for h in self.heights)
         self.gaps = [s and sg * (s.z - h) for s, h, sg in ((below, lo, -1), (above, hi, 1))]
         if any(g is not None and g < -1e-9 for g in self.gaps):
@@ -85,13 +86,47 @@ class LayeredKernel(Kernel):
                        for s, g in zip((below, above), self.gaps) if s and g < NEAR]
         self.pairs = [bool(s and g < NEAR) for s, g in zip((below, above), self.gaps)]
 
+    def observe(self, rows, curl=False):
+        for i in self.images:
+            i.observe(rows, curl)
+        return super().observe(rows, curl)
+
     def small(self, d, funcs):
         return LayeredKernel(d, self.heights, funcs, self.k0, self.n_clad, self.below, self.above)
 
     def floor(self, limit):
-        """Layers of the index of the core (a substrate) do not count: they make the modes leak a little."""
-        n = [v.real * self.k0 for s in (self.below, self.above) if s for v in s.n]
-        return max([self.k] + [v for v in n if v < 0.98 * limit])
+        """The fastest growing wave number that light beside the cores can have: that of the outer layers and of the modes that
+        a layer (the slab of a rib) guides. A substrate with the index of the cores only makes the modes leak a little."""
+        if limit in self._floor:
+            return self._floor[limit]
+        sides = []
+        for s in (self.below, self.above):
+            while s and s.n[-1].real * self.k0 >= 0.98 * limit:
+                s = Side(s.z, s.n[:-1], s.thickness[:-1]) if len(s.n) > 1 else None
+            sides.append(s)
+        out = max([self.k] + [s.n[-1].real * self.k0 for s in sides if s])
+        top = max([0.0] + [v.real * self.k0 for s in sides if s for v in s.n])
+        if top > out:
+            sides = [s and Side(s.z, tuple(complex(v.real) for v in s.n), s.thickness) for s in sides]
+            gap = self.gap_between(sides)
+
+            def resonance(kr):
+                """Zero for the modes of the layers without cores: TE and TM."""
+                b, t = (s.reflection(self.k0, self.n_clad, kr) if s else (0.0, 0.0) for s in sides)
+                back = np.exp(-2j * np.sqrt(self.k ** 2 - kr ** 2 + 0j).conj() * gap)
+                return [np.real(1 / x - y * back) if np.all(x) else np.real(1 / y - x * back) for x, y in zip(b, t)]
+            grid = np.linspace(out * (1 + 1e-9), top * (1 - 1e-9), 800)[::-1]
+            for f in np.transpose([resonance(v) for v in grid]):
+                for i in np.flatnonzero(f[:-1] * f[1:] < 0):
+                    if abs(f[i]) + abs(f[i + 1]) < 3:                     # no pole of the function itself
+                        out = max(out, grid[i])
+                        break
+        self._floor[limit] = out
+        return out
+
+    def gap_between(self, sides):
+        """Thickness of the cladding, as far as it has two sides."""
+        return sides[1].z - sides[0].z if all(sides) else 1e3
 
     def table(self, M, N):
         """Without the smooth part of the reflections, which REFLECTED gives."""
@@ -132,7 +167,17 @@ class LayeredKernel(Kernel):
             fields.setdefault((A.layer, A.order, B.layer, B.order, kind), []).append((a, b))
         for (la, pa, lb, pb, kind), members in fields.items():
             at = lambda name: _spline(rho, r[1], radial[jobs[la, pa], jobs[lb, pb], name])      # noqa: E731, B023
-            if kind == (2, 2):
+            if self.curl:
+                i, j = kind
+                if i == j == 2:
+                    continue
+                if i == 2 or j == 2:
+                    F = at(2 if j == 2 else 3) * (-s if 0 in kind else c)
+                elif i == j:
+                    F = at(1) * (2 * c * s) * (1 if i == 0 else -1)
+                else:
+                    F = (at(0) if i == 0 else -at(0)) - at(1) * (c * c - s * s)
+            elif kind == (2, 2):
                 F = at(3)
             elif kind[1] == 2:
                 F = at(2) * (c if kind[0] == 0 else s)
@@ -147,7 +192,7 @@ class LayeredKernel(Kernel):
                 if key not in done:
                     done[key] = cells(F, over(A.px, B.px), over(A.py, B.py))
                 K[a, b] = done[key]
-                if a != b:
+                if a != b and not self.curl:
                     K[b, a] = done[key] * self.sign[0, a, b] * self.sign[1, a, b]
         return K
 
@@ -183,6 +228,8 @@ class LayeredKernel(Kernel):
         w = w * (1 + 1j * up * np.pi / top * np.cos(np.pi * t / top) * bow)
         S = self._spectrum(kr, keys) * (w * kr / (2 * np.pi))            # [obs, source, kind, point]
         J = _bessel(kr, r)                                               # [order, point, distance]
+        if self.curl:
+            return np.stack([S[:, :, 0] @ J[0], S[:, :, 1] @ J[2], -1j * S[:, :, 2] @ J[1], -1j * S[:, :, 3] @ J[1]], -1).transpose(2, 0, 1, 3)
         return np.stack([S[:, :, 0] @ J[0], -S[:, :, 1] @ J[2], -1j * S[:, :, 2] @ J[1], S[:, :, 3] @ J[0]], -1).transpose(2, 0, 1, 3)
 
     def _spectrum(self, kr, keys):
@@ -207,6 +254,18 @@ class LayeredKernel(Kernel):
             """Received as waves that go (up, down) from waves sent (up, down): the three distinct coefficients."""
             D = 1 - b[i] * t[i] * turn ** 2
             return b[i] / D - cb, t[i] / D - ct, b[i] * t[i] * turn / D
+
+        if self.curl:                                       # -j K x E for the waves that arrive going up and down
+            g = -1j * k ** 2 / (2j * kz)
+            B, T, X = waves(1)
+            to_up, to_down = up[:, None] * (B * up + X * down), down[:, None] * (T * down + X * up)
+            a = g * kz * (to_up - to_down)
+            to_up, to_down = up[:, None] * (B * up - X * down), down[:, None] * (X * up - T * down)
+            b = g * kr * (to_up - to_down)
+            B, T, X = waves(0)
+            to_up, to_down = up[:, None] * (B * up + X * down), down[:, None] * (T * down + X * up)
+            c, e = g * kz * (to_down - to_up), g * kr * (to_up + to_down)
+            return np.stack([(c - a) / 2, (a + c) / 2, b, e], 2)
 
         uu, dd = up[:, None] * up, down[:, None] * down
         ud, du = up[:, None] * down, down[:, None] * up

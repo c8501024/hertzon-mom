@@ -79,6 +79,7 @@ class Cells:
         nc, np_, nl = len(cells), len(self.planes), len(shapes)
         W, local = np.zeros((nc + 1, nl, sub * sub, np_)), np.zeros((nc + 1, nl, 3, np_, np_))
         far = np.zeros((nc, nl, np_, np_))
+        covered = np.zeros((nc, nl, sub * sub))
         W[-1] = V
         at = np.repeat(cells, sub * sub, 0) * sub + np.tile(np.stack([px, py], 1), (nc, 1))
         for l, shape in enumerate(shapes if nc else ()):
@@ -89,10 +90,13 @@ class Cells:
             inv = np.where(lam > 1e-4, 1 / np.sqrt(np.maximum(lam, 1e-4)), 0)
             T = np.einsum("cai,ci,cbi->cab", U, inv, U)
             b = np.einsum("sa,cab->csb", V, T)
+            covered[:, l] = f
             W[:-1, l] = b * f[:, :, None]
             for t, (p, q) in enumerate(((0, 0), (0, 1), (1, 1))):
                 local[:-1, l, t] = np.einsum("cs,csa,csb->cab", f * (1 - f) * n[..., p] * n[..., q], b, b)
             far[:, l] = G @ T
+        if sub == SUBS[0]:
+            self.covered = covered                       # filled part of the small cells, for pictures
         return W, local, far
 
     def _spread(self, far):
